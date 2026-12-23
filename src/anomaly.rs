@@ -20,6 +20,7 @@ struct ContextCounts {
 pub struct Flag {
     pub round_index: usize,
     pub map: String,
+    pub match_id: String,
     pub number: u8,
     pub score: f64,
     pub unusual: Vec<String>,
@@ -107,6 +108,7 @@ pub fn flag(rounds: &[Round], top_fraction: f64) -> Vec<Flag> {
         .map(|(round_index, round)| Flag {
             round_index,
             map: round.map.clone(),
+            match_id: round.match_id.clone(),
             number: round.number,
             score: surprise(&baseline, round),
             unusual: rarest_actions(&baseline, round),

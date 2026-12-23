@@ -17,6 +17,9 @@ h2 { font-size: 1.45rem; margin: 0 0 18px; }
 .meta { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 16px; }
 section { margin: 0 0 42px; }
 .signature { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 22px; margin: 14px 0; }
+.signature-heading { margin: 0 0 8px; color: var(--accent); font-size: .9rem; letter-spacing: .08em; }
+.signature-summary { margin: 0 0 16px; font-weight: 600; }
+.help { margin: -12px 0 18px; font-size: .9rem; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
 .chip { border: 1px solid #28516a; border-radius: 999px; color: #a9e8ff; background: #102b3a; padding: 4px 11px; font-size: .84rem; }
 .action { display: grid; grid-template-columns: minmax(150px, 1.1fr) minmax(100px, 1.5fr) minmax(185px, 1fr); align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
@@ -28,7 +31,7 @@ table { width: 100%; border-collapse: collapse; background: var(--panel); border
 th, td { text-align: left; vertical-align: top; padding: 13px 15px; border-bottom: 1px solid var(--line); }
 th { color: #a9e8ff; font-size: .82rem; letter-spacing: .04em; }
 tbody tr:last-child td { border-bottom: 0; }
-.unusual { display: flex; flex-wrap: wrap; gap: 6px; }
+.unusual { display: flex; flex-wrap: wrap; gap: 8px; }
 .unusual .chip { font-size: .78rem; }
 footer { border-top: 1px solid var(--line); padding-top: 18px; color: var(--muted); font-size: .88rem; }
 @media (max-width: 680px) { main { padding: 30px 0; } .action { grid-template-columns: 1fr auto; } .bar-track { grid-column: 1 / -1; grid-row: 2; } .metrics { text-align: right; } table { display: block; overflow-x: auto; } }
@@ -64,11 +67,16 @@ pub fn render(
 
                     section aria-labelledby="signatures-heading" {
                         h2 id="signatures-heading" { "Signatures" }
+                        p class="muted help" {
+                            "How to read this: worst-case = 95% lower bound on confidence; lift = how much more likely than this team's average round."
+                        }
                         @if signatures.is_empty() {
                             p class="muted" { "No signatures met the mining thresholds." }
                         } @else {
                             @for (index, signature) in signatures.iter().take(8).enumerate() {
                                 article class="signature" {
+                                    h3 class="signature-heading" { "SIGNATURE #" (index + 1) }
+                                    p class="signature-summary" { (signature_summary(signature)) }
                                     div class="chips" aria-label="Conditions" {
                                         @for condition in &signature.conditions {
                                             span class="chip" { (condition.strip_prefix("c:").unwrap_or(condition)) }
@@ -94,7 +102,6 @@ pub fn render(
                                             }
                                         }
                                     }
-                                    span class="muted" { "Signature #" (index + 1) }
                                 }
                             }
                         }
@@ -109,6 +116,7 @@ pub fn render(
                                 thead {
                                     tr {
                                         th scope="col" { "Map" }
+                                        th scope="col" { "Match" }
                                         th scope="col" { "Round" }
                                         th scope="col" { "Score" }
                                         th scope="col" { "Unusual actions" }
@@ -118,6 +126,7 @@ pub fn render(
                                     @for flag in flags {
                                         tr {
                                             td { (&flag.map) }
+                                            td { (&flag.match_id) }
                                             td { "R" (flag.number) }
                                             td { (format!("{:.2}", flag.score)) }
                                             td {
@@ -140,6 +149,71 @@ pub fn render(
         }
     }
     .into_string()
+}
+
+fn signature_summary(signature: &Signature) -> String {
+    let mut conditions: Vec<&String> = signature.conditions.iter().collect();
+    conditions.sort_by_key(|condition| condition_order(condition));
+    let conditions = conditions
+        .into_iter()
+        .map(|condition| condition_label(condition))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut ranked_actions: Vec<_> = signature.actions.iter().collect();
+    ranked_actions
+        .sort_by(|left, right| summary_rule_score(right).total_cmp(&summary_rule_score(left)));
+    let actions = ranked_actions
+        .iter()
+        .take(2)
+        .map(|rule| action_label(&rule.action))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (support, total) = ranked_actions.first().map_or((0, 0), |rule| {
+        let total = if rule.confidence.is_finite() && rule.confidence > 0.0 {
+            (rule.support as f64 / rule.confidence).round() as usize
+        } else {
+            rule.support
+        };
+        (rule.support, total)
+    });
+
+    format!("{conditions} → {actions} — {support}/{total} rounds")
+}
+
+fn summary_rule_score(rule: &crate::mining::Rule) -> f64 {
+    rule.wilson_lower * rule.lift.ln().max(0.0) + 0.0001 * rule.support as f64
+}
+
+fn condition_label(condition: &str) -> String {
+    match condition {
+        "c:eco" => "eco rounds".to_owned(),
+        "c:half" => "half-buy".to_owned(),
+        "c:full" => "full-buy".to_owned(),
+        "c:side=atk" => "attack".to_owned(),
+        "c:side=def" => "defense".to_owned(),
+        "c:down2+" => "when down 2+".to_owned(),
+        "c:up2+" => "when up 2+".to_owned(),
+        "c:even" => "close score".to_owned(),
+        _ => condition
+            .strip_prefix("c:map=")
+            .or_else(|| condition.strip_prefix("c:"))
+            .unwrap_or(condition)
+            .replace('_', " "),
+    }
+}
+
+fn condition_order(condition: &str) -> u8 {
+    if condition.starts_with("c:map=") {
+        0
+    } else if condition.starts_with("c:side=") {
+        1
+    } else if matches!(condition, "c:eco" | "c:half" | "c:full") {
+        2
+    } else if matches!(condition, "c:down2+" | "c:up2+" | "c:even") {
+        3
+    } else {
+        4
+    }
 }
 
 fn action_label(action: &str) -> String {
@@ -183,7 +257,7 @@ fn agent_count_label(count: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_label, render};
+    use super::{action_label, render, signature_summary};
     use crate::anomaly::Flag;
     use crate::mining::{Rule, Signature};
 
@@ -213,6 +287,7 @@ mod tests {
         let flag = Flag {
             round_index: 0,
             map: "Ascent".to_owned(),
+            match_id: "match-123".to_owned(),
             number: 2,
             score: 3.21,
             unusual: vec!["a:early_util=Raze".to_owned()],
@@ -224,6 +299,53 @@ mod tests {
         assert!(page.contains("Signatures"));
         assert!(page.contains("Anomalies — possible new or prepared strats"));
         assert!(page.contains("Early util: Raze"));
+        assert!(page.contains("SIGNATURE #1"));
+        assert!(page.contains("Ascent · eco rounds → Plants B — 8/10 rounds"));
+        assert!(page.contains("How to read this: worst-case = 95% lower bound on confidence"));
+        assert!(page.contains("match-123"));
         assert!(page.contains("github.com/kaii-k/sentinel"));
+    }
+
+    #[test]
+    fn signature_summary_uses_plain_english_conditions_and_two_actions() {
+        let signature = Signature {
+            conditions: vec![
+                "c:eco".to_owned(),
+                "c:side=atk".to_owned(),
+                "c:map=Ascent".to_owned(),
+            ],
+            actions: vec![
+                Rule {
+                    conditions: vec![],
+                    action: "a:plant=B".to_owned(),
+                    support: 16,
+                    confidence: 1.0,
+                    lift: 1.0,
+                    wilson_lower: 0.8,
+                },
+                Rule {
+                    conditions: vec![],
+                    action: "a:plant<40s".to_owned(),
+                    support: 16,
+                    confidence: 1.0,
+                    lift: 1.0,
+                    wilson_lower: 0.8,
+                },
+                Rule {
+                    conditions: vec![],
+                    action: "a:first_kill=Jett1".to_owned(),
+                    support: 10,
+                    confidence: 0.625,
+                    lift: 1.0,
+                    wilson_lower: 0.5,
+                },
+            ],
+            score: 1.0,
+        };
+
+        assert_eq!(
+            signature_summary(&signature),
+            "Ascent · attack · eco rounds → Plants B, Plants before 0:40 — 16/16 rounds"
+        );
     }
 }

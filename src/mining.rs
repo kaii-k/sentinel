@@ -161,7 +161,28 @@ pub fn signatures(rules: &[Rule]) -> Vec<Signature> {
             .total_cmp(&left.score)
             .then_with(|| left.conditions.cmp(&right.conditions))
     });
-    signatures
+
+    let mut retained: Vec<Signature> = Vec::new();
+    for (index, signature) in signatures.iter().enumerate() {
+        let redundant = signatures[..index].iter().any(|higher_ranked| {
+            conditions_are_comparable(&signature.conditions, &higher_ranked.conditions)
+                && signature.actions.iter().all(|action| {
+                    higher_ranked
+                        .actions
+                        .iter()
+                        .any(|higher_action| higher_action.action == action.action)
+                })
+        });
+        if !redundant {
+            retained.push(signature.clone());
+        }
+    }
+    retained
+}
+
+fn conditions_are_comparable(left: &[String], right: &[String]) -> bool {
+    left.iter().all(|condition| right.contains(condition))
+        || right.iter().all(|condition| left.contains(condition))
 }
 
 fn rule_score(rule: &Rule) -> f64 {
@@ -505,5 +526,55 @@ mod tests {
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].actions.len(), 2);
         assert_eq!(grouped[0].score, super::rule_score(&generated[1]));
+    }
+
+    #[test]
+    fn signatures_drop_lower_ranked_comparable_groups_with_covered_actions() {
+        let rules = vec![
+            super::Rule {
+                conditions: vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()],
+                action: "a:plant=B".to_owned(),
+                support: 16,
+                confidence: 0.9,
+                lift: 4.0,
+                wilson_lower: 0.9,
+            },
+            super::Rule {
+                conditions: vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()],
+                action: "a:plant<40s".to_owned(),
+                support: 16,
+                confidence: 0.9,
+                lift: 2.0,
+                wilson_lower: 0.9,
+            },
+            super::Rule {
+                conditions: vec!["c:eco".to_owned()],
+                action: "a:plant=B".to_owned(),
+                support: 18,
+                confidence: 0.6,
+                lift: 2.0,
+                wilson_lower: 0.6,
+            },
+            super::Rule {
+                conditions: vec![
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                action: "a:plant<40s".to_owned(),
+                support: 10,
+                confidence: 0.7,
+                lift: 1.5,
+                wilson_lower: 0.5,
+            },
+        ];
+
+        let grouped = signatures(&rules);
+
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped[0].conditions,
+            vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()]
+        );
     }
 }
