@@ -2,6 +2,10 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub mod anomaly;
@@ -10,6 +14,7 @@ pub mod grid;
 pub mod mining;
 pub mod model;
 pub mod report;
+pub mod sites;
 pub mod synth;
 
 #[derive(Debug, Parser)]
@@ -21,6 +26,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List teams and their series counts from the GRID metadata.
+    Teams {
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+    },
+    /// Ingest all GRID series involving a team.
+    IngestAll {
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Ingest rounds stored as JSON.
     Ingest { path: std::path::PathBuf },
     /// Ingest one compressed GRID series feed.
@@ -78,6 +99,103 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Teams { root } => {
+            let rows = read_series_rows(&root)?;
+            let mut counts = HashMap::new();
+            for row in rows {
+                for team in row.teams.split(" vs ") {
+                    let team = strip_seed_suffix(team.trim());
+                    if !team.is_empty() {
+                        *counts.entry(team).or_insert(0_usize) += 1;
+                    }
+                }
+            }
+            let mut teams: Vec<_> = counts.into_iter().collect();
+            teams.sort_by(|left, right| {
+                right
+                    .1
+                    .cmp(&left.1)
+                    .then_with(|| left.0.to_lowercase().cmp(&right.0.to_lowercase()))
+            });
+            for (team, count) in teams {
+                println!("{team}: {count} series");
+            }
+        }
+        Command::IngestAll {
+            root,
+            team,
+            out,
+            limit,
+        } => {
+            let started = Instant::now();
+            let team_filter = team.to_lowercase();
+            let mut selected: Vec<_> = read_series_rows(&root)?
+                .into_iter()
+                .filter(|row| row.teams.to_lowercase().contains(&team_filter))
+                .collect();
+            if let Some(limit) = limit {
+                selected.truncate(limit);
+            }
+
+            let decompressed_bytes = AtomicU64::new(0);
+            let results: Vec<_> = selected
+                .par_iter()
+                .map(|row| {
+                    let path = root.join(&row.file);
+                    let parsed =
+                        grid::parse_series_with_counter(&path, &row.series_id, &decompressed_bytes);
+                    (row.series_id.clone(), path, parsed)
+                })
+                .collect();
+
+            let mut series_parsed = 0;
+            let mut all_rounds = Vec::new();
+            for (series_id, path, result) in results {
+                match result {
+                    Ok(rounds) => {
+                        series_parsed += 1;
+                        all_rounds.extend(rounds);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Warning: skipping series {series_id} at {}: {error:#}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+
+            let site_model = sites::build(&all_rounds);
+            sites::assign(&mut all_rounds, &site_model);
+            print_site_centroids(&site_model, &all_rounds);
+            let site_json =
+                serde_json::to_vec_pretty(&site_model).context("failed to serialize site model")?;
+            write_output(Path::new("data/sites.json"), &site_json)?;
+
+            all_rounds.retain(|round| round.team.to_lowercase().contains(&team_filter));
+            let maps: BTreeSet<String> = all_rounds.iter().map(|round| round.map.clone()).collect();
+            let output_path = out.unwrap_or_else(|| {
+                PathBuf::from(format!("data/rounds_{}.json", safe_filename(&team)))
+            });
+            let rounds_json = serde_json::to_vec_pretty(&all_rounds)
+                .context("failed to serialize ingested rounds")?;
+            write_output(&output_path, &rounds_json)?;
+
+            let elapsed_seconds = started.elapsed().as_secs_f64();
+            let decompressed_gb =
+                decompressed_bytes.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+            let throughput = if elapsed_seconds > 0.0 {
+                decompressed_gb / elapsed_seconds
+            } else {
+                0.0
+            };
+            println!("Series parsed: {series_parsed}");
+            println!("Rounds kept: {}", all_rounds.len());
+            println!("Maps: {}", maps.into_iter().collect::<Vec<_>>().join(", "));
+            println!("Decompressed: {decompressed_gb:.3} GB");
+            println!("Elapsed: {elapsed_seconds:.2} seconds");
+            println!("Throughput: {throughput:.3} GB/s");
+        }
         Command::Ingest { path } => {
             let contents = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
@@ -251,4 +369,150 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct SeriesRow {
+    series_id: String,
+    teams: String,
+    file: String,
+}
+
+fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
+    let path = root.join("val/series.csv");
+    let contents = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let mut lines = contents.lines();
+    let header = parse_csv_record(
+        lines
+            .next()
+            .context("series.csv is empty and has no header")?,
+    )?;
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|value| value == name)
+            .with_context(|| format!("{} has no {name} column", path.display()))
+    };
+    let series_id_column = column("series_id")?;
+    let teams_column = column("teams")?;
+    let file_column = column("file")?;
+    let mut rows = Vec::new();
+
+    for (line_index, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields = parse_csv_record(line)
+            .with_context(|| format!("invalid CSV record on line {}", line_index + 2))?;
+        let field = |index: usize, name: &str| {
+            fields
+                .get(index)
+                .with_context(|| format!("missing {name} on line {}", line_index + 2))
+        };
+        rows.push(SeriesRow {
+            series_id: field(series_id_column, "series_id")?.clone(),
+            teams: field(teams_column, "teams")?.clone(),
+            file: field(file_column, "file")?.clone(),
+        });
+    }
+    Ok(rows)
+}
+
+fn parse_csv_record(line: &str) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut characters = line.chars().peekable();
+
+    while let Some(character) = characters.next() {
+        if in_quotes {
+            match character {
+                '"' if characters.peek() == Some(&'"') => {
+                    characters.next();
+                    field.push('"');
+                }
+                '"' => in_quotes = false,
+                _ => field.push(character),
+            }
+        } else {
+            match character {
+                ',' => fields.push(std::mem::take(&mut field)),
+                '"' if field.is_empty() => in_quotes = true,
+                _ => field.push(character),
+            }
+        }
+    }
+    if in_quotes {
+        return Err(anyhow::anyhow!("unterminated quoted CSV field"));
+    }
+    fields.push(field);
+    Ok(fields)
+}
+
+fn strip_seed_suffix(team: &str) -> String {
+    if let Some((name, suffix)) = team.rsplit_once(" (")
+        && suffix.strip_suffix(')').is_some_and(|number| {
+            !number.is_empty() && number.chars().all(|character| character.is_ascii_digit())
+        })
+    {
+        return name.to_owned();
+    }
+    team.to_owned()
+}
+
+fn safe_filename(team: &str) -> String {
+    team.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn write_output(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    std::fs::write(path, contents).with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn print_site_centroids(model: &sites::SiteModel, rounds: &[model::Round]) {
+    let mut counts = HashMap::new();
+    let mut seen_events = HashSet::new();
+    for round in rounds {
+        for (event_index, event) in round.events.iter().enumerate() {
+            if let model::Event::Plant { site, .. } = event
+                && seen_events.insert((
+                    round.match_id.clone(),
+                    round.map.clone(),
+                    round.number,
+                    event_index,
+                ))
+            {
+                *counts.entry((round.map.clone(), *site)).or_insert(0_usize) += 1;
+            }
+        }
+    }
+
+    let mut maps: Vec<_> = model.maps.iter().collect();
+    maps.sort_by(|left, right| left.0.cmp(right.0));
+    for (map, centroids) in maps {
+        let summary = centroids
+            .iter()
+            .map(|(x, y, site)| {
+                let count = counts.get(&(map.clone(), *site)).copied().unwrap_or(0);
+                format!("{site}=({x:.1}, {y:.1}) plants={count}")
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        println!("{map}: {summary}");
+    }
 }

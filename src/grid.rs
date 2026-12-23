@@ -7,15 +7,30 @@ use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Parse one zstd-compressed GRID JSONL series feed into team-perspective rounds.
 pub fn parse_series(path: &Path, series_id: &str) -> Result<Vec<Round>> {
+    let decompressed_bytes = AtomicU64::new(0);
+    parse_series_with_counter(path, series_id, &decompressed_bytes)
+}
+
+/// Parse a feed and add each decompressed byte read to `decompressed_bytes`.
+pub fn parse_series_with_counter(
+    path: &Path,
+    series_id: &str,
+    decompressed_bytes: &AtomicU64,
+) -> Result<Vec<Round>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let decoder = zstd::stream::read::Decoder::new(file)
         .with_context(|| format!("failed to decode {} as zstd", path.display()))?;
-    let mut reader = BufReader::new(decoder);
+    let counting_reader = CountingReader {
+        inner: decoder,
+        bytes_read: decompressed_bytes,
+    };
+    let mut reader = BufReader::new(counting_reader);
     let mut line = String::new();
     let mut line_number = 0_usize;
     let mut state = ParserState::default();
@@ -44,6 +59,19 @@ pub fn parse_series(path: &Path, series_id: &str) -> Result<Vec<Round>> {
     }
 
     Ok(state.finish())
+}
+
+struct CountingReader<'a, R> {
+    inner: R,
+    bytes_read: &'a AtomicU64,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.inner.read(buffer)?;
+        self.bytes_read.fetch_add(bytes as u64, Ordering::Relaxed);
+        Ok(bytes)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,8 +228,6 @@ struct TeamState {
 struct PlayerState {
     #[serde(default)]
     id: String,
-    #[serde(default)]
-    name: String,
     #[serde(default)]
     character: CharacterState,
 }
