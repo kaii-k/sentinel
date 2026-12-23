@@ -44,18 +44,14 @@ pub fn surprise(baseline: &Baseline, round: &Round) -> f64 {
     let context = baseline.contexts.get(&context_key(round)).unwrap_or(&empty);
     let actions = action_items(round);
     let denominator = context.rounds as f64 + 2.0;
-    let present_score = if actions.is_empty() {
-        0.0
-    } else {
-        actions
-            .iter()
-            .map(|action| {
-                let count = context.actions.get(action).copied().unwrap_or(0) as f64;
-                -((count + 1.0) / denominator).ln()
-            })
-            .sum::<f64>()
-            / actions.len() as f64
-    };
+    let mut weighted_score = 0.0;
+    let mut total_weight = 0.0;
+    for action in &actions {
+        let count = context.actions.get(action).copied().unwrap_or(0) as f64;
+        let weight = action_weight(action);
+        weighted_score += -((count + 1.0) / denominator).ln() * weight;
+        total_weight += weight;
+    }
 
     let mut common_actions: Vec<(&String, usize)> = context
         .actions
@@ -67,17 +63,35 @@ pub fn surprise(baseline: &Baseline, round: &Round) -> f64 {
             .cmp(left_count)
             .then_with(|| left_action.cmp(right_action))
     });
-    let missing_score = common_actions
+    for (_, count) in common_actions
         .iter()
         .take(3)
         .filter(|(action, _)| !actions.contains(action))
-        .map(|(_, count)| {
-            let p_missing = (context.rounds as f64 - *count as f64 + 1.0) / denominator;
-            -p_missing.ln()
-        })
-        .sum::<f64>();
+    {
+        let p_missing = (context.rounds as f64 - *count as f64 + 1.0) / denominator;
+        weighted_score += -p_missing.ln();
+        total_weight += 1.0;
+    }
 
-    present_score + missing_score
+    if total_weight == 0.0 {
+        0.0
+    } else {
+        weighted_score / total_weight
+    }
+}
+
+fn action_weight(action: &str) -> f64 {
+    if action.starts_with("a:first_kill=") {
+        0.3
+    } else if action.starts_with("a:exec_agents=") {
+        1.5
+    } else if action.starts_with("a:plant=")
+        || matches!(action, "a:plant<40s" | "a:plant40-70s" | "a:plant>70s")
+    {
+        1.2
+    } else {
+        1.0
+    }
 }
 
 /// Return the highest-scoring fraction of rounds, in descending score order.
@@ -147,7 +161,7 @@ fn context_key(round: &Round) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_baseline, surprise};
+    use super::{action_weight, build_baseline, surprise};
     use crate::model::{Event, Round, Side};
 
     fn round(events: Vec<Event>) -> Round {
@@ -180,5 +194,14 @@ mod tests {
         ]);
 
         assert!(surprise(&baseline, &common) < surprise(&baseline, &unseen));
+    }
+
+    #[test]
+    fn action_items_use_the_requested_weights() {
+        assert_eq!(action_weight("a:first_kill=Jett1"), 0.3);
+        assert_eq!(action_weight("a:exec_agents=4+"), 1.5);
+        assert_eq!(action_weight("a:plant=B"), 1.2);
+        assert_eq!(action_weight("a:plant<40s"), 1.2);
+        assert_eq!(action_weight("a:early_util=Raze"), 1.0);
     }
 }

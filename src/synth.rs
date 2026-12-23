@@ -30,7 +30,7 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
 
     (0..n_rounds)
         .map(|index| {
-            let map = MAPS[(index / 3) % MAPS.len()];
+            let map = MAPS[(index / 24) % MAPS.len()];
             if map != current_map {
                 current_map = map;
                 team_score = 0;
@@ -140,7 +140,7 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
             Round {
                 match_id: match_id.clone(),
                 map: map.to_owned(),
-                number: (index % u8::MAX as usize + 1) as u8,
+                number: (index % 24 + 1) as u8,
                 team: team.to_owned(),
                 side,
                 score_diff,
@@ -159,8 +159,9 @@ mod tests {
 
     #[test]
     fn score_difference_tracks_prior_results_and_resets_on_map_change() {
-        let rounds = generate("Test", 10, 17);
+        let rounds = generate("Test", 30, 17);
         let mut previous_map: Option<String> = None;
+        let mut previous_number = 0;
         let mut team_score = 0_i8;
         let mut opponent_score = 0_i8;
 
@@ -168,13 +169,16 @@ mod tests {
             if previous_map.as_deref() != Some(round.map.as_str()) {
                 team_score = 0;
                 opponent_score = 0;
+                previous_number = 0;
             }
+            assert_eq!(round.number, previous_number + 1);
             assert_eq!(round.score_diff, team_score - opponent_score);
             if round.won {
                 team_score += 1;
             } else {
                 opponent_score += 1;
             }
+            previous_number = round.number;
             previous_map = Some(round.map.clone());
         }
     }

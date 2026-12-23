@@ -1,6 +1,7 @@
 //! Feature extraction for behavioral analysis.
 
 use crate::model::{Event, Round, Side};
+use std::collections::HashSet;
 
 /// Convert a round into the items used by behavioral-rule mining.
 pub fn round_to_items(r: &Round) -> Vec<String> {
@@ -61,6 +62,23 @@ pub fn round_to_items(r: &Round) -> Vec<String> {
         Event::Ability { t, agent, .. } if *t < 15.0 => Some(format!("a:early_util={agent}")),
         _ => None,
     }));
+    let exec_agents = r
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Ability { t, agent, .. } if *t < 20.0 => Some(agent.as_str()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>()
+        .len();
+    items.push(format!(
+        "a:exec_agents={}",
+        match exec_agents {
+            0..=1 => "0-1",
+            2..=3 => "2-3",
+            _ => "4+",
+        }
+    ));
     items.push(if r.won {
         "a:won".to_owned()
     } else {
@@ -105,5 +123,64 @@ mod tests {
         assert!(items.iter().any(|item| item == "a:plant<40s"));
         assert!(is_condition("c:eco"));
         assert!(!is_condition("a:plant=B"));
+    }
+
+    #[test]
+    fn execution_agent_count_uses_distinct_agents_before_twenty_seconds() {
+        let round = Round {
+            match_id: "test-match".to_owned(),
+            map: "Ascent".to_owned(),
+            number: 1,
+            team: "Test".to_owned(),
+            side: Side::Attack,
+            score_diff: 0,
+            team_loadout: 1500,
+            events: vec![
+                Event::Ability {
+                    t: 4.0,
+                    player: "Raze1".to_owned(),
+                    agent: "Raze".to_owned(),
+                    ability: "Paint Shells".to_owned(),
+                },
+                Event::Ability {
+                    t: 8.0,
+                    player: "Raze1".to_owned(),
+                    agent: "Raze".to_owned(),
+                    ability: "Blast Pack".to_owned(),
+                },
+                Event::Ability {
+                    t: 12.0,
+                    player: "Sage1".to_owned(),
+                    agent: "Sage".to_owned(),
+                    ability: "Slow Orb".to_owned(),
+                },
+                Event::Ability {
+                    t: 16.0,
+                    player: "Omen1".to_owned(),
+                    agent: "Omen".to_owned(),
+                    ability: "Paranoia".to_owned(),
+                },
+                Event::Ability {
+                    t: 19.0,
+                    player: "Jett1".to_owned(),
+                    agent: "Jett".to_owned(),
+                    ability: "Updraft".to_owned(),
+                },
+                Event::Ability {
+                    t: 20.0,
+                    player: "Phoenix1".to_owned(),
+                    agent: "Phoenix".to_owned(),
+                    ability: "Curveball".to_owned(),
+                },
+            ],
+            won: true,
+            label: None,
+        };
+
+        assert!(
+            round_to_items(&round)
+                .iter()
+                .any(|item| item == "a:exec_agents=4+")
+        );
     }
 }
