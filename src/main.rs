@@ -56,8 +56,14 @@ enum Command {
         #[arg(long, default_value = "data/anomalies.json")]
         out: std::path::PathBuf,
     },
-    /// Report anomalies for a team.
-    Report { team: String },
+    /// Generate a self-contained scouting report for a team.
+    Report {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        team: String,
+        #[arg(long, default_value = "report.html")]
+        out: std::path::PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -184,7 +190,29 @@ fn main() -> Result<()> {
                 .with_context(|| format!("failed to write {}", out.display()))?;
             println!("Anomaly detection completed in {:?}", started.elapsed());
         }
-        Command::Report { team } => println!("Would report anomalies for {team}."),
+        Command::Report { path, team, out } => {
+            let started = Instant::now();
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let rounds: Vec<model::Round> = serde_json::from_str(&contents)
+                .with_context(|| format!("failed to parse rounds from {}", path.display()))?;
+
+            let transactions: Vec<Vec<String>> =
+                rounds.iter().map(features::round_to_items).collect();
+            let itemsets = mining::frequent_itemsets(&transactions, 8, 4);
+            let rules: Vec<mining::Rule> = mining::rules(&itemsets, transactions.len(), 0.65, 1.2)
+                .into_iter()
+                .filter(|rule| rule.wilson_lower >= 0.5)
+                .collect();
+            let signatures = mining::signatures(&rules);
+            let flags = anomaly::flag(&rounds, 0.05);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let page = report::render(&team, rounds.len(), &signatures, &flags, elapsed_ms);
+
+            std::fs::write(&out, page)
+                .with_context(|| format!("failed to write {}", out.display()))?;
+            println!("Scouting report written to {}", out.display());
+        }
     }
     Ok(())
 }
