@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::time::Instant;
 
 pub mod anomaly;
 pub mod features;
@@ -32,7 +33,19 @@ enum Command {
         out: std::path::PathBuf,
     },
     /// Mine behavioral rules from ingested rounds.
-    Mine,
+    Mine {
+        path: std::path::PathBuf,
+        #[arg(long, default_value_t = 8)]
+        min_support: usize,
+        #[arg(long, default_value_t = 0.65)]
+        min_conf: f64,
+        #[arg(long, default_value_t = 1.2)]
+        min_lift: f64,
+        #[arg(long, default_value_t = 4)]
+        max_len: usize,
+        #[arg(long, default_value = "data/rules.json")]
+        out: std::path::PathBuf,
+    },
     /// Report anomalies for a team.
     Report { team: String },
 }
@@ -59,7 +72,40 @@ fn main() -> Result<()> {
             std::fs::write(&out, json)
                 .with_context(|| format!("failed to write {}", out.display()))?;
         }
-        Command::Mine => println!("Would mine behavioral rules with FP-Growth."),
+        Command::Mine {
+            path,
+            min_support,
+            min_conf,
+            min_lift,
+            max_len,
+            out,
+        } => {
+            let started = Instant::now();
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let rounds: Vec<model::Round> = serde_json::from_str(&contents)
+                .with_context(|| format!("failed to parse rounds from {}", path.display()))?;
+            let transactions: Vec<Vec<String>> =
+                rounds.iter().map(features::round_to_items).collect();
+            let itemsets = mining::frequent_itemsets(&transactions, min_support, max_len);
+            let rules = mining::rules(&itemsets, transactions.len(), min_conf, min_lift);
+
+            for rule in rules.iter().take(15) {
+                println!(
+                    "IF {} THEN {}   (conf {:.0}%, lift {:.1}, n={})",
+                    rule.conditions.join(" AND "),
+                    rule.action,
+                    rule.confidence * 100.0,
+                    rule.lift,
+                    rule.support
+                );
+            }
+
+            let json = serde_json::to_vec_pretty(&rules).context("failed to serialize rules")?;
+            std::fs::write(&out, json)
+                .with_context(|| format!("failed to write {}", out.display()))?;
+            println!("Mining completed in {:?}", started.elapsed());
+        }
         Command::Report { team } => println!("Would report anomalies for {team}."),
     }
     Ok(())

@@ -1,12 +1,129 @@
 //! Behavioral rule mining with FP-Growth.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// A frequent set of items and the number of transactions containing it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Itemset {
     pub items: Vec<String>,
     pub support: usize,
+}
+
+/// A behavioral rule derived from a frequent itemset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    pub conditions: Vec<String>,
+    pub action: String,
+    pub support: usize,
+    pub confidence: f64,
+    pub lift: f64,
+}
+
+/// Generate condition-to-action rules from frequent itemsets and their supports.
+pub fn rules(
+    itemsets: &[Itemset],
+    n_transactions: usize,
+    min_confidence: f64,
+    min_lift: f64,
+) -> Vec<Rule> {
+    if n_transactions == 0 {
+        return Vec::new();
+    }
+
+    let supports: HashMap<Vec<String>, usize> = itemsets
+        .iter()
+        .map(|itemset| {
+            let mut items = itemset.items.clone();
+            items.sort();
+            (items, itemset.support)
+        })
+        .collect();
+    let mut candidates = Vec::new();
+
+    for itemset in itemsets {
+        let actions: Vec<&String> = itemset
+            .items
+            .iter()
+            .filter(|item| item.starts_with("a:"))
+            .collect();
+        if actions.len() != 1 {
+            continue;
+        }
+
+        let action = actions[0];
+        if action == "a:won" || action == "a:lost" {
+            continue;
+        }
+
+        let mut conditions: Vec<String> = itemset
+            .items
+            .iter()
+            .filter(|item| item.as_str() != action.as_str())
+            .cloned()
+            .collect();
+        if conditions.is_empty() || conditions.iter().any(|item| !item.starts_with("c:")) {
+            continue;
+        }
+        conditions.sort();
+
+        let mut itemset_key = itemset.items.clone();
+        itemset_key.sort();
+        let Some(&itemset_support) = supports.get(&itemset_key) else {
+            continue;
+        };
+        let Some(&condition_support) = supports.get(&conditions) else {
+            continue;
+        };
+        let Some(&action_support) = supports.get(&vec![(*action).clone()]) else {
+            continue;
+        };
+        if condition_support == 0 || action_support == 0 {
+            continue;
+        }
+
+        let confidence = itemset_support as f64 / condition_support as f64;
+        let lift = confidence / (action_support as f64 / n_transactions as f64);
+        if confidence >= min_confidence && lift >= min_lift {
+            candidates.push(Rule {
+                conditions,
+                action: (*action).clone(),
+                support: itemset_support,
+                confidence,
+                lift,
+            });
+        }
+    }
+
+    let mut retained = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let redundant = candidates.iter().enumerate().any(|(other_index, other)| {
+            if index == other_index
+                || candidate.action != other.action
+                || other.conditions.len() >= candidate.conditions.len()
+                || candidate.confidence - other.confidence >= 0.05
+            {
+                return false;
+            }
+            other
+                .conditions
+                .iter()
+                .all(|condition| candidate.conditions.binary_search(condition).is_ok())
+        });
+        if !redundant {
+            retained.push(candidate.clone());
+        }
+    }
+
+    retained.sort_by(|left, right| {
+        let left_score = left.confidence * (left.support as f64 + 1.0).ln();
+        let right_score = right.confidence * (right.support as f64 + 1.0).ln();
+        right_score
+            .total_cmp(&left_score)
+            .then_with(|| left.conditions.cmp(&right.conditions))
+            .then_with(|| left.action.cmp(&right.action))
+    });
+    retained
 }
 
 /// Find the frequent itemsets in a collection of transactions.
@@ -205,7 +322,7 @@ fn mine(
 
 #[cfg(test)]
 mod tests {
-    use super::{Itemset, frequent_itemsets};
+    use super::{Itemset, frequent_itemsets, rules};
 
     fn classic_transactions() -> Vec<Vec<String>> {
         [
@@ -251,5 +368,35 @@ mod tests {
                 .count();
             assert_eq!(itemset.support, support, "itemset: {:?}", itemset.items);
         }
+    }
+
+    #[test]
+    fn generated_rules_have_expected_confidence_and_lift() {
+        let transactions = [
+            ["c:eco", "c:map=Ascent", "a:plant=B"],
+            ["c:eco", "c:map=Ascent", "a:plant=B"],
+            ["c:eco", "c:map=Ascent", "a:plant=B"],
+            ["c:eco", "c:map=Ascent", "a:plant=A"],
+            ["c:half", "c:map=Ascent", "a:plant=A"],
+            ["c:eco", "c:map=Bind", "a:plant=A"],
+            ["c:half", "c:map=Bind", "a:plant=A"],
+        ]
+        .iter()
+        .map(|transaction| transaction.iter().map(|item| (*item).to_owned()).collect())
+        .collect::<Vec<Vec<String>>>();
+        let itemsets = frequent_itemsets(&transactions, 1, 3);
+
+        let generated = rules(&itemsets, transactions.len(), 0.7, 1.2);
+        let rule = generated
+            .iter()
+            .find(|rule| {
+                rule.action == "a:plant=B"
+                    && rule.conditions == vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()]
+            })
+            .expect("expected eco Ascent plant rule");
+
+        assert!((rule.confidence - 0.75).abs() < 1e-10);
+        assert!((rule.lift - 1.75).abs() < 1e-10);
+        assert_eq!(rule.support, 3);
     }
 }

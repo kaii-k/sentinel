@@ -24,17 +24,25 @@ const ANOMALY_ABILITIES: [(&str, &str); 4] = [
 pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
     let mut rng = Xorshift64::new(seed);
     let match_id = format!("synth-{seed}");
+    let mut current_map = "";
+    let mut team_score = 0_i8;
+    let mut opponent_score = 0_i8;
 
     (0..n_rounds)
         .map(|index| {
             let map = MAPS[(index / 3) % MAPS.len()];
+            if map != current_map {
+                current_map = map;
+                team_score = 0;
+                opponent_score = 0;
+            }
             let side = if (index / 12) % 2 == 0 {
                 Side::Attack
             } else {
                 Side::Defense
             };
             let team_loadout = [1200, 3000, 5000][index % 3];
-            let score_diff = rng.range(9) as i8 - 4;
+            let score_diff = team_score - opponent_score;
             let won = rng.range(2) == 0;
             let is_anomaly = rng.range(100) < 5;
             let is_predictable_eco =
@@ -123,6 +131,12 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
 
             events.sort_by(|left, right| event_time(left).total_cmp(&event_time(right)));
 
+            if won {
+                team_score += 1;
+            } else {
+                opponent_score += 1;
+            }
+
             Round {
                 match_id: match_id.clone(),
                 map: map.to_owned(),
@@ -136,6 +150,33 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate;
+
+    #[test]
+    fn score_difference_tracks_prior_results_and_resets_on_map_change() {
+        let rounds = generate("Test", 10, 17);
+        let mut previous_map: Option<String> = None;
+        let mut team_score = 0_i8;
+        let mut opponent_score = 0_i8;
+
+        for round in rounds {
+            if previous_map.as_deref() != Some(round.map.as_str()) {
+                team_score = 0;
+                opponent_score = 0;
+            }
+            assert_eq!(round.score_diff, team_score - opponent_score);
+            if round.won {
+                team_score += 1;
+            } else {
+                opponent_score += 1;
+            }
+            previous_map = Some(round.map.clone());
+        }
+    }
 }
 
 fn event_time(event: &Event) -> f32 {
