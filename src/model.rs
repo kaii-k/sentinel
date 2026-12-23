@@ -19,6 +19,8 @@ pub struct Round {
     pub team_loadout: u32,
     pub events: Vec<Event>,
     pub won: bool,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

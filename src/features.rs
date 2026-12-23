@@ -94,6 +94,7 @@ mod tests {
             team_loadout: 1500,
             events: vec![Event::Plant { t: 30.0, site: 'B' }],
             won: true,
+            label: None,
         };
 
         let items = round_to_items(&round);

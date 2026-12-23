@@ -147,6 +147,7 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
                 team_loadout,
                 events,
                 won,
+                label: is_anomaly.then(|| "anomaly".to_owned()),
             }
         })
         .collect()

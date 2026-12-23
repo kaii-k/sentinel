@@ -48,6 +48,14 @@ enum Command {
         #[arg(long, default_value = "data/rules.json")]
         out: std::path::PathBuf,
     },
+    /// Flag rounds that are unusual for their map and side.
+    Anomalies {
+        path: std::path::PathBuf,
+        #[arg(long, default_value_t = 0.05)]
+        top: f64,
+        #[arg(long, default_value = "data/anomalies.json")]
+        out: std::path::PathBuf,
+    },
     /// Report anomalies for a team.
     Report { team: String },
 }
@@ -125,6 +133,56 @@ fn main() -> Result<()> {
             std::fs::write(&out, json)
                 .with_context(|| format!("failed to write {}", out.display()))?;
             println!("Mining completed in {:?}", started.elapsed());
+        }
+        Command::Anomalies { path, top, out } => {
+            let started = Instant::now();
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let rounds: Vec<model::Round> = serde_json::from_str(&contents)
+                .with_context(|| format!("failed to parse rounds from {}", path.display()))?;
+            let flags = anomaly::flag(&rounds, top);
+
+            for flag in &flags {
+                println!(
+                    "⚠ {} R{}  score {:.2}  unusual: {}",
+                    flag.map,
+                    flag.number,
+                    flag.score,
+                    flag.unusual.join(", ")
+                );
+            }
+
+            if rounds.iter().any(|round| round.label.is_some()) {
+                let actual_anomalies = rounds
+                    .iter()
+                    .filter(|round| round.label.as_deref() == Some("anomaly"))
+                    .count();
+                let true_positives = flags
+                    .iter()
+                    .filter(|flag| rounds[flag.round_index].label.as_deref() == Some("anomaly"))
+                    .count();
+                let precision = if flags.is_empty() {
+                    0.0
+                } else {
+                    true_positives as f64 / flags.len() as f64
+                };
+                let recall = if actual_anomalies == 0 {
+                    0.0
+                } else {
+                    true_positives as f64 / actual_anomalies as f64
+                };
+                println!(
+                    "Precision {:.1}%  Recall {:.1}%",
+                    precision * 100.0,
+                    recall * 100.0
+                );
+            }
+
+            let json =
+                serde_json::to_vec_pretty(&flags).context("failed to serialize anomaly flags")?;
+            std::fs::write(&out, json)
+                .with_context(|| format!("failed to write {}", out.display()))?;
+            println!("Anomaly detection completed in {:?}", started.elapsed());
         }
         Command::Report { team } => println!("Would report anomalies for {team}."),
     }
