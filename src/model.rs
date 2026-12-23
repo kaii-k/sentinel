@@ -14,11 +14,17 @@ pub struct Round {
     pub map: String,
     pub number: u8,
     pub team: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub opponent: String,
     pub side: Side,
     pub score_diff: i8,
     pub team_loadout: u32,
     pub events: Vec<Event>,
     pub won: bool,
+    #[serde(default)]
+    pub pistol: bool,
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -30,15 +36,33 @@ pub enum Event {
         killer: String,
         victim: String,
         weapon: String,
+        #[serde(default)]
+        killer_team: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
     },
     Ability {
         t: f32,
         player: String,
         agent: String,
         ability: String,
+        #[serde(default)]
+        team: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
     },
     Plant {
         t: f32,
         site: char,
+        #[serde(default)]
+        team: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
     },
 }

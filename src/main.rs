@@ -23,6 +23,16 @@ struct Cli {
 enum Command {
     /// Ingest rounds stored as JSON.
     Ingest { path: std::path::PathBuf },
+    /// Ingest one compressed GRID series feed.
+    IngestGrid {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        series: String,
+        #[arg(long)]
+        team: Option<String>,
+        #[arg(long, default_value = "data/rounds.json")]
+        out: std::path::PathBuf,
+    },
     /// Generate synthetic rounds and write them as JSON.
     Synth {
         #[arg(long)]
@@ -81,6 +91,32 @@ fn main() -> Result<()> {
                     features::round_to_items(round)
                 );
             }
+        }
+        Command::IngestGrid {
+            path,
+            series,
+            team,
+            out,
+        } => {
+            let mut rounds = grid::parse_series(&path, &series)?;
+            if let Some(team_filter) = team {
+                let team_filter = team_filter.to_lowercase();
+                rounds.retain(|round| round.team.to_lowercase().contains(team_filter.as_str()));
+            }
+            let maps: std::collections::BTreeSet<&str> =
+                rounds.iter().map(|round| round.map.as_str()).collect();
+            println!("Maps: {}", maps.into_iter().collect::<Vec<_>>().join(", "));
+            println!("Loaded {} rounds", rounds.len());
+            for round in rounds.iter().take(3) {
+                println!(
+                    "Round {}: {:?}",
+                    round.number,
+                    features::round_to_items(round)
+                );
+            }
+            let json = serde_json::to_vec_pretty(&rounds).context("failed to serialize rounds")?;
+            std::fs::write(&out, json)
+                .with_context(|| format!("failed to write {}", out.display()))?;
         }
         Command::Synth { team, rounds, out } => {
             let rounds = synth::generate(&team, rounds, 0);

@@ -172,26 +172,44 @@ mod tests {
             map: "Ascent".to_owned(),
             number: 1,
             team: "Test".to_owned(),
+            team_id: "test-id".to_owned(),
+            opponent: "Other".to_owned(),
             side: Side::Attack,
             score_diff: 0,
             team_loadout: 1500,
             events,
             won: true,
+            pistol: false,
             label: None,
         }
     }
 
     #[test]
     fn common_pattern_scores_lower_than_never_seen_actions() {
-        let common = round(vec![Event::Plant { t: 30.0, site: 'B' }]);
+        let common = round(vec![Event::Plant {
+            t: 30.0,
+            site: 'B',
+            team: "test-id".to_owned(),
+            x: 0.0,
+            y: 0.0,
+        }]);
         let baseline = build_baseline(&vec![common.clone(); 6]);
         let unseen = round(vec![
-            Event::Plant { t: 80.0, site: 'A' },
+            Event::Plant {
+                t: 80.0,
+                site: 'A',
+                team: "test-id".to_owned(),
+                x: 0.0,
+                y: 0.0,
+            },
             Event::Ability {
                 t: 10.0,
                 player: "Yoru1".to_owned(),
                 agent: "Yoru".to_owned(),
                 ability: "Gatecrash".to_owned(),
+                team: "test-id".to_owned(),
+                x: 0.0,
+                y: 0.0,
             },
         ]);
 

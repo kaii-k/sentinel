@@ -31,6 +31,7 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
     (0..n_rounds)
         .map(|index| {
             let map = MAPS[(index / 24) % MAPS.len()];
+            let number = (index % 24 + 1) as u8;
             if map != current_map {
                 current_map = map;
                 team_score = 0;
@@ -56,11 +57,17 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
                         player: format!("{agent}1"),
                         agent: (*agent).to_owned(),
                         ability: (*ability).to_owned(),
+                        team: team.to_owned(),
+                        x: 0.0,
+                        y: 0.0,
                     });
                 }
                 events.push(Event::Plant {
                     t: 65.0 + rng.range(26) as f32,
                     site: 'A',
+                    team: team.to_owned(),
+                    x: 0.0,
+                    y: 0.0,
                 });
             } else if is_predictable_eco && rng.range(5) < 4 {
                 let ability = if rng.range(2) == 0 {
@@ -73,15 +80,24 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
                     player: "Raze1".to_owned(),
                     agent: "Raze".to_owned(),
                     ability: ability.to_owned(),
+                    team: team.to_owned(),
+                    x: 0.0,
+                    y: 0.0,
                 });
                 events.push(Event::Plant {
                     t: 25.0 + rng.range(15) as f32,
                     site: 'B',
+                    team: team.to_owned(),
+                    x: 0.0,
+                    y: 0.0,
                 });
             } else {
                 events.push(Event::Plant {
                     t: 30.0 + rng.range(61) as f32,
                     site: if rng.range(2) == 0 { 'A' } else { 'B' },
+                    team: team.to_owned(),
+                    x: 0.0,
+                    y: 0.0,
                 });
                 let ability_count = rng.range(3);
                 for _ in 0..ability_count {
@@ -91,6 +107,9 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
                         player: format!("{agent}1"),
                         agent: agent.to_owned(),
                         ability: ability.to_owned(),
+                        team: team.to_owned(),
+                        x: 0.0,
+                        y: 0.0,
                     });
                 }
             }
@@ -126,6 +145,9 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
                     killer: killer.to_owned(),
                     victim: victim.to_owned(),
                     weapon: ["Vandal", "Phantom", "Operator", "Sheriff"][rng.range(4)].to_owned(),
+                    killer_team: team.to_owned(),
+                    x: 0.0,
+                    y: 0.0,
                 });
             }
 
@@ -140,13 +162,16 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
             Round {
                 match_id: match_id.clone(),
                 map: map.to_owned(),
-                number: (index % 24 + 1) as u8,
+                number,
                 team: team.to_owned(),
+                team_id: team.to_owned(),
+                opponent: "Opponent".to_owned(),
                 side,
                 score_diff,
                 team_loadout,
                 events,
                 won,
+                pistol: number == 1 || number == 13,
                 label: is_anomaly.then(|| "anomaly".to_owned()),
             }
         })

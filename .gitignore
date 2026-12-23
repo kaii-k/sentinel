@@ -1,3 +1,9 @@
 /target
 /data/
 report.html
+stl-hackathon-2026-grid-starter/
+*.zst
+*.jsonl
+*.parquet
+*.sqlite
+*.duckdb
