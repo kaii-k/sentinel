@@ -41,6 +41,8 @@ enum Command {
         min_conf: f64,
         #[arg(long, default_value_t = 1.2)]
         min_lift: f64,
+        #[arg(long, default_value_t = 0.5)]
+        min_wilson: f64,
         #[arg(long, default_value_t = 4)]
         max_len: usize,
         #[arg(long, default_value = "data/rules.json")]
@@ -77,6 +79,7 @@ fn main() -> Result<()> {
             min_support,
             min_conf,
             min_lift,
+            min_wilson,
             max_len,
             out,
         } => {
@@ -88,20 +91,37 @@ fn main() -> Result<()> {
             let transactions: Vec<Vec<String>> =
                 rounds.iter().map(features::round_to_items).collect();
             let itemsets = mining::frequent_itemsets(&transactions, min_support, max_len);
-            let rules = mining::rules(&itemsets, transactions.len(), min_conf, min_lift);
+            let rules: Vec<mining::Rule> =
+                mining::rules(&itemsets, transactions.len(), min_conf, min_lift)
+                    .into_iter()
+                    .filter(|rule| rule.wilson_lower >= min_wilson)
+                    .collect();
+            let signatures = mining::signatures(&rules);
 
-            for rule in rules.iter().take(15) {
+            for (index, signature) in signatures.iter().take(8).enumerate() {
                 println!(
-                    "IF {} THEN {}   (conf {:.0}%, lift {:.1}, n={})",
-                    rule.conditions.join(" AND "),
-                    rule.action,
-                    rule.confidence * 100.0,
-                    rule.lift,
-                    rule.support
+                    "SIGNATURE #{}  [{}]",
+                    index + 1,
+                    signature.conditions.join(" · ")
                 );
+                for rule in &signature.actions {
+                    println!(
+                        "  → {:<20} conf {:>2.0}%  (≥{:>2.0}% worst-case)  lift {:.1}  n={}",
+                        rule.action,
+                        rule.confidence * 100.0,
+                        rule.wilson_lower * 100.0,
+                        rule.lift,
+                        rule.support
+                    );
+                }
             }
 
-            let json = serde_json::to_vec_pretty(&rules).context("failed to serialize rules")?;
+            let output = serde_json::json!({
+                "rules": rules,
+                "signatures": signatures,
+            });
+            let json =
+                serde_json::to_vec_pretty(&output).context("failed to serialize mining output")?;
             std::fs::write(&out, json)
                 .with_context(|| format!("failed to write {}", out.display()))?;
             println!("Mining completed in {:?}", started.elapsed());

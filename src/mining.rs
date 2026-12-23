@@ -18,6 +18,15 @@ pub struct Rule {
     pub support: usize,
     pub confidence: f64,
     pub lift: f64,
+    pub wilson_lower: f64,
+}
+
+/// A group of behavioral rules sharing the same conditions.
+#[derive(Debug, Clone, Serialize)]
+pub struct Signature {
+    pub conditions: Vec<String>,
+    pub actions: Vec<Rule>,
+    pub score: f64,
 }
 
 /// Generate condition-to-action rules from frequent itemsets and their supports.
@@ -91,6 +100,7 @@ pub fn rules(
                 support: itemset_support,
                 confidence,
                 lift,
+                wilson_lower: wilson_lower(confidence, condition_support),
             });
         }
     }
@@ -116,14 +126,58 @@ pub fn rules(
     }
 
     retained.sort_by(|left, right| {
-        let left_score = left.confidence * (left.support as f64 + 1.0).ln();
-        let right_score = right.confidence * (right.support as f64 + 1.0).ln();
-        right_score
-            .total_cmp(&left_score)
+        rule_score(right)
+            .total_cmp(&rule_score(left))
             .then_with(|| left.conditions.cmp(&right.conditions))
             .then_with(|| left.action.cmp(&right.action))
     });
     retained
+}
+
+/// Group rules by their conditions, ranked by their strongest rule score.
+pub fn signatures(rules: &[Rule]) -> Vec<Signature> {
+    let mut groups: HashMap<Vec<String>, Vec<Rule>> = HashMap::new();
+    for rule in rules {
+        groups
+            .entry(rule.conditions.clone())
+            .or_default()
+            .push(rule.clone());
+    }
+
+    let mut signatures: Vec<Signature> = groups
+        .into_iter()
+        .map(|(conditions, actions)| Signature {
+            score: actions
+                .iter()
+                .map(rule_score)
+                .fold(f64::NEG_INFINITY, f64::max),
+            conditions,
+            actions,
+        })
+        .collect();
+    signatures.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.conditions.cmp(&right.conditions))
+    });
+    signatures
+}
+
+fn rule_score(rule: &Rule) -> f64 {
+    rule.wilson_lower * rule.lift.ln().max(0.0) + 0.0001 * rule.support as f64
+}
+
+fn wilson_lower(confidence: f64, n: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let n = n as f64;
+    let z_squared = 1.96_f64 * 1.96;
+    let denominator = 1.0 + z_squared / n;
+    let center = confidence + z_squared / (2.0 * n);
+    let margin = 1.96 * (confidence * (1.0 - confidence) / n + z_squared / (4.0 * n * n)).sqrt();
+    (center - margin) / denominator
 }
 
 /// Find the frequent itemsets in a collection of transactions.
@@ -322,7 +376,7 @@ fn mine(
 
 #[cfg(test)]
 mod tests {
-    use super::{Itemset, frequent_itemsets, rules};
+    use super::{Itemset, frequent_itemsets, rules, signatures};
 
     fn classic_transactions() -> Vec<Vec<String>> {
         [
@@ -398,5 +452,58 @@ mod tests {
         assert!((rule.confidence - 0.75).abs() < 1e-10);
         assert!((rule.lift - 1.75).abs() < 1e-10);
         assert_eq!(rule.support, 3);
+    }
+
+    #[test]
+    fn wilson_lower_bound_for_eight_of_ten_is_about_point_four_nine() {
+        let itemsets = vec![
+            Itemset {
+                items: vec!["c:condition".to_owned()],
+                support: 10,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned()],
+                support: 8,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned(), "c:condition".to_owned()],
+                support: 8,
+            },
+        ];
+
+        let generated = rules(&itemsets, 10, 0.0, 0.0);
+        let rule = generated
+            .iter()
+            .find(|rule| rule.action == "a:plant=B")
+            .expect("expected plant rule");
+        assert!((rule.wilson_lower - 0.49).abs() < 0.01);
+    }
+
+    #[test]
+    fn signatures_group_matching_conditions_and_use_the_best_rule_score() {
+        let generated = vec![
+            super::Rule {
+                conditions: vec!["c:eco".to_owned()],
+                action: "a:plant=B".to_owned(),
+                support: 8,
+                confidence: 0.8,
+                lift: 1.5,
+                wilson_lower: 0.5,
+            },
+            super::Rule {
+                conditions: vec!["c:eco".to_owned()],
+                action: "a:plant<40s".to_owned(),
+                support: 7,
+                confidence: 0.7,
+                lift: 1.8,
+                wilson_lower: 0.6,
+            },
+        ];
+
+        let grouped = signatures(&generated);
+
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].actions.len(), 2);
+        assert_eq!(grouped[0].score, super::rule_score(&generated[1]));
     }
 }
