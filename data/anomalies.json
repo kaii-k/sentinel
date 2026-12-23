@@ -1,0 +1,200 @@
+[
+  {
+    "round_index": 280,
+    "map": "Lotus",
+    "number": 17,
+    "score": 2.002815846698779,
+    "unusual": [
+      "a:early_util=Sova",
+      "a:exec_agents=4+",
+      "a:early_util=Jett"
+    ]
+  },
+  {
+    "round_index": 33,
+    "map": "Bind",
+    "number": 10,
+    "score": 1.978384170016598,
+    "unusual": [
+      "a:early_util=Jett",
+      "a:exec_agents=4+",
+      "a:early_util=Raze"
+    ]
+  },
+  {
+    "round_index": 255,
+    "map": "Haven",
+    "number": 16,
+    "score": 1.9460890918541263,
+    "unusual": [
+      "a:exec_agents=4+",
+      "a:early_util=Jett",
+      "a:early_util=Raze"
+    ]
+  },
+  {
+    "round_index": 204,
+    "map": "Ascent",
+    "number": 13,
+    "score": 1.885294084453439,
+    "unusual": [
+      "a:early_util=Omen",
+      "a:exec_agents=2-3",
+      "a:early_util=Sova"
+    ]
+  },
+  {
+    "round_index": 291,
+    "map": "Ascent",
+    "number": 4,
+    "score": 1.8769482163058315,
+    "unusual": [
+      "a:early_util=Sage",
+      "a:exec_agents=2-3",
+      "a:early_util=Omen"
+    ]
+  },
+  {
+    "round_index": 108,
+    "map": "Ascent",
+    "number": 13,
+    "score": 1.7547534449885704,
+    "unusual": [
+      "a:early_util=Jett",
+      "a:exec_agents=4+",
+      "a:early_util=Raze"
+    ]
+  },
+  {
+    "round_index": 110,
+    "map": "Ascent",
+    "number": 15,
+    "score": 1.751317775999728,
+    "unusual": [
+      "a:early_util=Jett",
+      "a:exec_agents=4+",
+      "a:early_util=Raze"
+    ]
+  },
+  {
+    "round_index": 296,
+    "map": "Ascent",
+    "number": 9,
+    "score": 1.7263100364184276,
+    "unusual": [
+      "a:exec_agents=2-3",
+      "a:early_util=Omen",
+      "a:plant40-70s"
+    ]
+  },
+  {
+    "round_index": 174,
+    "map": "Lotus",
+    "number": 7,
+    "score": 1.706598010263007,
+    "unusual": [
+      "a:exec_agents=2-3",
+      "a:early_util=Sage",
+      "a:plant40-70s"
+    ]
+  },
+  {
+    "round_index": 53,
+    "map": "Haven",
+    "number": 6,
+    "score": 1.6300923332927635,
+    "unusual": [
+      "a:early_util=Raze",
+      "a:early_util=Sova",
+      "a:exec_agents=4+"
+    ]
+  },
+  {
+    "round_index": 245,
+    "map": "Haven",
+    "number": 6,
+    "score": 1.6259958835634087,
+    "unusual": [
+      "a:early_util=Raze",
+      "a:early_util=Sova",
+      "a:exec_agents=4+"
+    ]
+  },
+  {
+    "round_index": 247,
+    "map": "Haven",
+    "number": 8,
+    "score": 1.6259958835634087,
+    "unusual": [
+      "a:early_util=Raze",
+      "a:early_util=Sova",
+      "a:exec_agents=4+"
+    ]
+  },
+  {
+    "round_index": 43,
+    "map": "Bind",
+    "number": 20,
+    "score": 1.573415326305355,
+    "unusual": [
+      "a:exec_agents=4+",
+      "a:early_util=Jett",
+      "a:early_util=Raze"
+    ]
+  },
+  {
+    "round_index": 274,
+    "map": "Lotus",
+    "number": 11,
+    "score": 1.5601198109226937,
+    "unusual": [
+      "a:first_kill=Phoenix1",
+      "a:early_util=Sova",
+      "a:exec_agents=4+"
+    ]
+  },
+  {
+    "round_index": 47,
+    "map": "Bind",
+    "number": 24,
+    "score": 1.556757969008638,
+    "unusual": [
+      "a:exec_agents=4+",
+      "a:early_util=Jett",
+      "a:early_util=Raze"
+    ]
+  },
+  {
+    "round_index": 269,
+    "map": "Lotus",
+    "number": 6,
+    "score": 1.5468981226148186,
+    "unusual": [
+      "a:first_kill=Raze1",
+      "a:early_util=Sova",
+      "a:exec_agents=4+"
+    ]
+  },
+  {
+    "round_index": 82,
+    "map": "Lotus",
+    "number": 11,
+    "score": 1.524295497161777,
+    "unusual": [
+      "a:early_util=Sova",
+      "a:exec_agents=4+",
+      "a:early_util=Jett"
+    ]
+  },
+  {
+    "round_index": 41,
+    "map": "Bind",
+    "number": 18,
+    "score": 1.499795359102576,
+    "unusual": [
+      "a:exec_agents=4+",
+      "a:early_util=Jett",
+      "a:early_util=Raze"
+    ]
+  }
+]
