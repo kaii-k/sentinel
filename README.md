@@ -7,6 +7,8 @@ behaviour, and raises an alert when something new appears. Sentinel does the sam
 opposing team: it learns their habits from official GRID match data, compares them with
 every other team in the dataset, and flags rounds that don't fit their usual play.
 
+**[▶ Live sample report (synthetic data)](https://kaii-k.github.io/sentinel/sample_report.html)**
+
 The result is a one-page scouting report that a coach can read in 30 seconds before a match.
 
 > Built in Rust with RustRover and Junie for the Cloud9 × JetBrains *Sky's The Limit*
