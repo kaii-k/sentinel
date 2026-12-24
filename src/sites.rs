@@ -43,7 +43,7 @@ pub fn build(rounds: &[Round]) -> SiteModel {
         } else {
             2
         };
-        maps.insert(map, cluster(&points, k));
+        maps.insert(map.clone(), cluster(&points, k, &map, points.len()));
     }
     apply_label_remaps(&mut maps);
     SiteModel { maps }
@@ -78,37 +78,81 @@ pub fn assign(rounds: &mut [Round], model: &SiteModel) {
     }
 }
 
-fn cluster(points: &[(f32, f32)], k: usize) -> Vec<(f32, f32, char)> {
+fn cluster(
+    points: &[(f32, f32)],
+    k: usize,
+    map: &str,
+    total_points: usize,
+) -> Vec<(f32, f32, char)> {
     if points.is_empty() || k == 0 {
         return Vec::new();
     }
 
-    let Some((first_index, _)) = points.iter().enumerate().min_by(|(_, left), (_, right)| {
-        left.0
-            .total_cmp(&right.0)
-            .then_with(|| left.1.total_cmp(&right.1))
-    }) else {
+    let cluster_count = k.min(points.len());
+    let mut best = None;
+    for restart in 0..10 {
+        let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ restart as u64;
+        let result = run_kmeans(points, cluster_count, seed);
+        if best
+            .as_ref()
+            .is_none_or(|current: &KMeansResult| result.inertia < current.inertia)
+        {
+            best = Some(result);
+        }
+    }
+    let Some(best) = best else {
         return Vec::new();
     };
-    let mut centers = vec![points[first_index]];
 
-    while centers.len() < k {
-        let mut farthest_index = 0;
-        let mut farthest_distance = -1.0_f64;
-        for (index, point) in points.iter().enumerate() {
-            let nearest_distance = centers
-                .iter()
-                .map(|center| squared_distance(*point, *center))
-                .fold(f64::INFINITY, f64::min);
-            if nearest_distance > farthest_distance {
-                farthest_index = index;
-                farthest_distance = nearest_distance;
-            }
-        }
-        centers.push(points[farthest_index]);
+    let trimmed_points = trim_cluster_outliers(points, &best.centers);
+    let refined = run_kmeans_from_centers(&trimmed_points, best.centers);
+
+    if refined.centers.iter().enumerate().any(|(index, center)| {
+        refined.centers[index + 1..]
+            .iter()
+            .any(|other| squared_distance(*center, *other) < 2500.0_f64.powi(2))
+    }) {
+        eprintln!("WARNING: {map} sites look merged");
     }
 
-    for _ in 0..50 {
+    let mut sizes = vec![0; refined.centers.len()];
+    for point in points {
+        sizes[nearest_center(*point, &refined.centers)] += 1;
+    }
+    let mut clusters: Vec<_> = refined.centers.into_iter().zip(sizes).collect();
+    clusters.sort_by(|((left_x, left_y), _), ((right_x, right_y), _)| {
+        left_x
+            .total_cmp(right_x)
+            .then_with(|| left_y.total_cmp(right_y))
+    });
+    for (index, (_, size)) in clusters.iter().enumerate() {
+        if (*size as f64) < total_points as f64 * 0.05 {
+            eprintln!(
+                "Warning: map {map:?} site cluster {} contains {size} of {total_points} plants (<5%)",
+                char::from(b'A' + index as u8)
+            );
+        }
+    }
+    clusters
+        .into_iter()
+        .enumerate()
+        .map(|(index, ((x, y), _))| (x, y, char::from(b'A' + index as u8)))
+        .collect()
+}
+
+struct KMeansResult {
+    centers: Vec<(f32, f32)>,
+    inertia: f64,
+}
+
+fn run_kmeans(points: &[(f32, f32)], k: usize, seed: u64) -> KMeansResult {
+    let mut rng = XorShift64(seed);
+    let centers = initialize_kmeans_plus_plus(points, k, &mut rng);
+    run_kmeans_from_centers(points, centers)
+}
+
+fn run_kmeans_from_centers(points: &[(f32, f32)], mut centers: Vec<(f32, f32)>) -> KMeansResult {
+    for _ in 0..100 {
         let mut sums = vec![(0.0_f64, 0.0_f64, 0_usize); centers.len()];
         for point in points {
             let index = nearest_center(*point, &centers);
@@ -116,24 +160,131 @@ fn cluster(points: &[(f32, f32)], k: usize) -> Vec<(f32, f32, char)> {
             sums[index].1 += point.1 as f64;
             sums[index].2 += 1;
         }
+
+        let mut changed = false;
         for (center, (sum_x, sum_y, count)) in centers.iter_mut().zip(sums) {
             if count > 0 {
-                center.0 = (sum_x / count as f64) as f32;
-                center.1 = (sum_y / count as f64) as f32;
+                let updated = ((sum_x / count as f64) as f32, (sum_y / count as f64) as f32);
+                changed |= center.0.total_cmp(&updated.0) != std::cmp::Ordering::Equal
+                    || center.1.total_cmp(&updated.1) != std::cmp::Ordering::Equal;
+                *center = updated;
             }
+        }
+        if !changed {
+            break;
         }
     }
 
-    centers.sort_by(|left, right| {
-        left.0
-            .total_cmp(&right.0)
-            .then_with(|| left.1.total_cmp(&right.1))
-    });
-    centers
+    let mut inertia = 0.0;
+    for point in points {
+        let index = nearest_center(*point, &centers);
+        inertia += squared_distance(*point, centers[index]);
+    }
+    KMeansResult { centers, inertia }
+}
+
+fn trim_cluster_outliers(points: &[(f32, f32)], centers: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut distances = vec![Vec::new(); centers.len()];
+    for point in points {
+        let index = nearest_center(*point, centers);
+        distances[index].push(squared_distance(*point, centers[index]).sqrt());
+    }
+    let thresholds: Vec<_> = distances
         .into_iter()
-        .enumerate()
-        .map(|(index, (x, y))| (x, y, char::from(b'A' + index as u8)))
+        .map(|mut cluster_distances| {
+            if cluster_distances.is_empty() {
+                0.0
+            } else {
+                cluster_distances.sort_by(f64::total_cmp);
+                let middle = cluster_distances.len() / 2;
+                let median = if cluster_distances.len() % 2 == 0 {
+                    (cluster_distances[middle - 1] + cluster_distances[middle]) / 2.0
+                } else {
+                    cluster_distances[middle]
+                };
+                median * 4.0
+            }
+        })
+        .collect();
+
+    points
+        .iter()
+        .copied()
+        .filter(|point| {
+            let index = nearest_center(*point, centers);
+            squared_distance(*point, centers[index]).sqrt() <= thresholds[index]
+        })
         .collect()
+}
+
+fn initialize_kmeans_plus_plus(
+    points: &[(f32, f32)],
+    k: usize,
+    rng: &mut XorShift64,
+) -> Vec<(f32, f32)> {
+    let first_index = rng.index(points.len());
+    let mut selected = vec![first_index];
+    let mut centers = vec![points[first_index]];
+
+    while centers.len() < k {
+        let weights: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                if selected.contains(&index) {
+                    0.0
+                } else {
+                    centers
+                        .iter()
+                        .map(|center| squared_distance(*point, *center))
+                        .fold(f64::INFINITY, f64::min)
+                }
+            })
+            .collect();
+        let total_weight: f64 = weights.iter().sum();
+        let next_index = if total_weight > 0.0 {
+            let target = rng.unit_f64() * total_weight;
+            let mut cumulative = 0.0;
+            weights
+                .iter()
+                .position(|weight| {
+                    cumulative += weight;
+                    cumulative > target
+                })
+                .unwrap_or_else(|| {
+                    weights
+                        .iter()
+                        .rposition(|weight| *weight > 0.0)
+                        .unwrap_or(0)
+                })
+        } else {
+            (0..points.len())
+                .find(|index| !selected.contains(index))
+                .unwrap_or(0)
+        };
+        selected.push(next_index);
+        centers.push(points[next_index]);
+    }
+    centers
+}
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn index(&mut self, length: usize) -> usize {
+        (self.next_u64() % length as u64) as usize
+    }
+
+    fn unit_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
+    }
 }
 
 fn nearest_center(point: (f32, f32), centers: &[(f32, f32)]) -> usize {
@@ -257,5 +408,64 @@ mod tests {
         assert_eq!(sites[0], sites[1]);
         assert_eq!(sites[2], sites[3]);
         assert_ne!(sites[0], sites[2]);
+    }
+
+    #[test]
+    fn dense_clusters_keep_both_sites_and_trim_far_outliers() {
+        let mut points = Vec::with_capacity(1205);
+        for index in 0..900 {
+            points.push(((index % 30) as f32, (index / 30) as f32));
+        }
+        for index in 0..300 {
+            points.push((9000.0 + (index % 30) as f32, (index / 30) as f32));
+        }
+        points.extend([
+            (400.0, 500.0),
+            (-500.0, 300.0),
+            (700.0, -400.0),
+            (-300.0, -600.0),
+            (800.0, 250.0),
+        ]);
+
+        let mut rounds = vec![Round {
+            match_id: "outlier-match".to_owned(),
+            map: "Ascent".to_owned(),
+            number: 2,
+            team: "Blue".to_owned(),
+            team_id: "blue-id".to_owned(),
+            opponent: "Red".to_owned(),
+            side: Side::Attack,
+            score_diff: 0,
+            team_loadout: 3000,
+            events: points
+                .iter()
+                .enumerate()
+                .map(|(index, (x, y))| Event::Plant {
+                    t: index as f32,
+                    site: '?',
+                    team: "blue-id".to_owned(),
+                    x: *x,
+                    y: *y,
+                })
+                .collect(),
+            won: false,
+            pistol: false,
+            label: None,
+        }];
+
+        let model = build(&rounds);
+        let centroids = &model.maps["Ascent"];
+
+        assert_eq!(centroids.len(), 2);
+        assert!((centroids[0].0 - 14.5).abs() < 1.0);
+        assert!((centroids[0].1 - 14.5).abs() < 1.0);
+        assert!((centroids[1].0 - 9014.5).abs() < 1.0);
+        assert!((centroids[1].1 - 4.5).abs() < 1.0);
+
+        assign(&mut rounds, &model);
+        assert!(rounds[0].events.iter().all(|event| match event {
+            Event::Plant { site, .. } => *site != '?',
+            _ => true,
+        }));
     }
 }

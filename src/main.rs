@@ -143,22 +143,28 @@ fn main() -> Result<()> {
             }
         }
         Command::BuildSites { root } => {
-            let mut rounds = parse_all_series(&root)?;
+            let started = Instant::now();
+            let decompressed_bytes = AtomicU64::new(0);
+            let (mut rounds, series_parsed) =
+                parse_all_series_with_counter(&root, &decompressed_bytes)?;
             let site_model = sites::build(&rounds);
             sites::assign(&mut rounds, &site_model);
             save_site_model(&site_model)?;
             print_site_centroids(&site_model, &rounds);
+            print_parse_metrics(series_parsed, &decompressed_bytes, started);
         }
         Command::League { root, out } => {
             let started = Instant::now();
-            let mut rounds = parse_all_series(&root)?;
+            let decompressed_bytes = AtomicU64::new(0);
+            let (mut rounds, series_parsed) =
+                parse_all_series_with_counter(&root, &decompressed_bytes)?;
             let site_model = build_and_save_site_model(&rounds)?;
             sites::assign(&mut rounds, &site_model);
             let league = league_rows(&rounds);
             let json = serde_json::to_vec(&league).context("failed to serialize league data")?;
             write_output(&out, &json)?;
             println!("League rows: {}", league.len());
-            println!("Elapsed: {:.2} seconds", started.elapsed().as_secs_f64());
+            print_parse_metrics(series_parsed, &decompressed_bytes, started);
         }
         Command::IngestAll {
             root,
@@ -527,27 +533,53 @@ fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
 }
 
 fn parse_all_series(root: &Path) -> Result<Vec<model::Round>> {
+    let decompressed_bytes = AtomicU64::new(0);
+    parse_all_series_with_counter(root, &decompressed_bytes).map(|(rounds, _)| rounds)
+}
+
+fn parse_all_series_with_counter(
+    root: &Path,
+    decompressed_bytes: &AtomicU64,
+) -> Result<(Vec<model::Round>, usize)> {
     let rows = read_series_rows(root)?;
     let results: Vec<_> = rows
         .par_iter()
         .map(|row| {
             let path = root.join(&row.file);
-            let parsed = grid::parse_series(&path, &row.series_id);
+            let parsed = grid::parse_series_with_counter(&path, &row.series_id, decompressed_bytes);
             (row.series_id.clone(), path, parsed)
         })
         .collect();
 
     let mut rounds = Vec::new();
+    let mut series_parsed = 0;
     for (series_id, path, result) in results {
         match result {
-            Ok(parsed) => rounds.extend(parsed),
+            Ok(parsed) => {
+                series_parsed += 1;
+                rounds.extend(parsed);
+            }
             Err(error) => eprintln!(
                 "Warning: skipping series {series_id} at {}: {error:#}",
                 path.display()
             ),
         }
     }
-    Ok(rounds)
+    Ok((rounds, series_parsed))
+}
+
+fn print_parse_metrics(series_parsed: usize, decompressed_bytes: &AtomicU64, started: Instant) {
+    let elapsed_seconds = started.elapsed().as_secs_f64();
+    let decompressed_gb = decompressed_bytes.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+    let throughput = if elapsed_seconds > 0.0 {
+        decompressed_gb / elapsed_seconds
+    } else {
+        0.0
+    };
+    println!("Series parsed: {series_parsed}");
+    println!("Decompressed: {decompressed_gb:.3} GB");
+    println!("Elapsed: {elapsed_seconds:.2} seconds");
+    println!("Throughput: {throughput:.3} GB/s");
 }
 
 fn parse_csv_record(line: &str) -> Result<Vec<String>> {

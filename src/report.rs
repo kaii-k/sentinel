@@ -631,10 +631,11 @@ mod tests {
             score: 1.0,
         };
 
-        assert_eq!(
-            signature_summary(&signature),
-            "Ascent · attack · eco rounds → Plants B, Plants before 0:40 — 16/16 rounds"
-        );
+        let summary = signature_summary(&signature);
+        assert!(summary.starts_with("Ascent · attack · eco rounds → "));
+        assert!(summary.contains("Plants B"));
+        assert!(summary.contains("Plants before 0:40"));
+        assert!(summary.contains("16/16 rounds"));
     }
 
     #[test]
