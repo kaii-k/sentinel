@@ -210,16 +210,22 @@ fn main() -> Result<()> {
                     let path = root.join(&row.file);
                     let parsed =
                         grid::parse_series_with_counter(&path, &row.series_id, &decompressed_bytes);
-                    (row.series_id.clone(), path, parsed)
+                    (
+                        row.series_id.clone(),
+                        path,
+                        row.scheduled_start.clone().unwrap_or_default(),
+                        parsed,
+                    )
                 })
                 .collect();
 
             let mut series_parsed = 0;
             let mut all_rounds = Vec::new();
-            for (series_id, path, result) in results {
+            for (series_id, path, date, result) in results {
                 match result {
-                    Ok(rounds) => {
+                    Ok(mut rounds) => {
                         series_parsed += 1;
+                        set_round_dates(&mut rounds, &date);
                         all_rounds.extend(rounds);
                     }
                     Err(error) => {
@@ -547,16 +553,22 @@ fn parse_all_series_with_counter(
         .map(|row| {
             let path = root.join(&row.file);
             let parsed = grid::parse_series_with_counter(&path, &row.series_id, decompressed_bytes);
-            (row.series_id.clone(), path, parsed)
+            (
+                row.series_id.clone(),
+                path,
+                row.scheduled_start.clone().unwrap_or_default(),
+                parsed,
+            )
         })
         .collect();
 
     let mut rounds = Vec::new();
     let mut series_parsed = 0;
-    for (series_id, path, result) in results {
+    for (series_id, path, date, result) in results {
         match result {
-            Ok(parsed) => {
+            Ok(mut parsed) => {
                 series_parsed += 1;
+                set_round_dates(&mut parsed, &date);
                 rounds.extend(parsed);
             }
             Err(error) => eprintln!(
@@ -566,6 +578,12 @@ fn parse_all_series_with_counter(
         }
     }
     Ok((rounds, series_parsed))
+}
+
+fn set_round_dates(rounds: &mut [model::Round], date: &str) {
+    for round in rounds {
+        round.date = date.to_owned();
+    }
 }
 
 fn print_parse_metrics(series_parsed: usize, decompressed_bytes: &AtomicU64, started: Instant) {
@@ -685,8 +703,30 @@ fn league_rows(rounds: &[model::Round]) -> Vec<mining::LeagueRound> {
         .map(|round| mining::LeagueRound {
             team: round.team.clone(),
             items: features::round_to_items(round),
+            plant_time: round_plant_time(round),
         })
         .collect()
+}
+
+fn round_plant_time(round: &model::Round) -> Option<f32> {
+    if !matches!(&round.side, model::Side::Attack) {
+        return None;
+    }
+    round
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            model::Event::Plant { t, team, .. }
+                if t.is_finite()
+                    && !team.is_empty()
+                    && (team.eq_ignore_ascii_case(&round.team_id)
+                        || team.eq_ignore_ascii_case(&round.team)) =>
+            {
+                Some(*t)
+            }
+            _ => None,
+        })
+        .min_by(f32::total_cmp)
 }
 
 fn load_site_model() -> Result<Option<sites::SiteModel>> {
@@ -804,6 +844,7 @@ mod tests {
         let make_round = |side, pistol| Round {
             match_id: "match".to_owned(),
             map: "Ascent".to_owned(),
+            date: String::new(),
             number: 2,
             team: "Blue".to_owned(),
             team_id: "blue".to_owned(),
@@ -830,6 +871,7 @@ mod tests {
         let mut rounds = vec![Round {
             match_id: "match".to_owned(),
             map: "Ascent".to_owned(),
+            date: String::new(),
             number: 2,
             team: "Blue".to_owned(),
             team_id: "blue".to_owned(),
@@ -857,5 +899,6 @@ mod tests {
 
         assert!(rows[0].items.contains(&"a:plant=A".to_owned()));
         assert!(!rows[0].items.contains(&"a:plant=?".to_owned()));
+        assert_eq!(rows[0].plant_time, Some(20.0));
     }
 }

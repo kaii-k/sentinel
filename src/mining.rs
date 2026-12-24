@@ -30,6 +30,8 @@ pub struct Rule {
 pub struct LeagueRound {
     pub team: String,
     pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant_time: Option<f32>,
 }
 
 /// A group of behavioral rules sharing the same conditions.
@@ -87,7 +89,7 @@ pub fn rules_for_league(
         }
 
         let action = actions[0];
-        if action == "a:won" || action == "a:lost" {
+        if is_outcome_action(action) {
             continue;
         }
 
@@ -136,6 +138,10 @@ pub fn rules_for_league(
 
     candidates.sort_by(compare_rules);
     candidates
+}
+
+fn is_outcome_action(action: &str) -> bool {
+    matches!(action, "a:won" | "a:lost" | "a:lost_opening") || action.starts_with("a:first_kill=")
 }
 
 fn prune_redundant_rules(candidates: Vec<Rule>) -> Vec<Rule> {
@@ -550,6 +556,33 @@ mod tests {
         .collect()
     }
 
+    #[test]
+    fn outcome_items_are_never_rule_actions() {
+        let outcomes = ["a:won", "a:lost", "a:lost_opening", "a:first_kill=Jett"];
+        let mut itemsets = vec![Itemset {
+            items: vec!["c:eco".to_owned()],
+            support: 10,
+        }];
+        for action in outcomes.into_iter().chain(["a:plant=B"]) {
+            itemsets.push(Itemset {
+                items: vec![action.to_owned()],
+                support: 8,
+            });
+            itemsets.push(Itemset {
+                items: vec!["c:eco".to_owned(), action.to_owned()],
+                support: 6,
+            });
+        }
+
+        let generated = rules(&itemsets, 10, 0.0, 0.0);
+
+        assert!(generated.iter().any(|rule| rule.action == "a:plant=B"));
+        assert!(generated.iter().all(|rule| {
+            !matches!(rule.action.as_str(), "a:won" | "a:lost" | "a:lost_opening")
+                && !rule.action.starts_with("a:first_kill=")
+        }));
+    }
+
     fn has_itemset(itemsets: &[Itemset], expected: &[&str], support: usize) -> bool {
         let mut expected: Vec<&str> = expected.to_vec();
         expected.sort_unstable();
@@ -623,11 +656,13 @@ mod tests {
                 } else {
                     vec!["c:eco".to_owned()]
                 },
+                plant_time: None,
             })
             .collect();
         league.extend((0..40).map(|_| LeagueRound {
             team: "Report Team".to_owned(),
             items: vec!["c:eco".to_owned(), "a:plant=B".to_owned()],
+            plant_time: None,
         }));
         let rule = Rule {
             conditions: vec!["c:eco".to_owned()],
@@ -691,6 +726,7 @@ mod tests {
                 LeagueRound {
                     team: "Other Team".to_owned(),
                     items,
+                    plant_time: None,
                 }
             })
             .collect();

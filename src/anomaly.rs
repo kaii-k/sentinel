@@ -3,7 +3,7 @@
 use crate::features::round_to_items;
 use crate::model::{Round, Side};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default)]
 pub struct Baseline {
@@ -124,6 +124,17 @@ pub fn flag(rounds: &[Round], top_fraction: f64) -> Vec<Flag> {
             .total_cmp(&left.score)
             .then_with(|| left.round_index.cmp(&right.round_index))
     });
+    let mut seen = HashSet::new();
+    flags.retain(|flag| {
+        let mut unusual = flag.unusual.clone();
+        unusual.sort();
+        unusual.dedup();
+        seen.insert((
+            flag.map.to_ascii_lowercase(),
+            flag.match_id.clone(),
+            unusual,
+        ))
+    });
     let count = ((flags.len() as f64 * top_fraction.min(1.0)).ceil() as usize).max(1);
     flags.truncate(count);
     flags
@@ -132,7 +143,10 @@ pub fn flag(rounds: &[Round], top_fraction: f64) -> Vec<Flag> {
 fn rarest_actions(baseline: &Baseline, round: &Round) -> Vec<String> {
     let context = baseline.contexts.get(&context_key(round));
     let denominator = context.map_or(2.0, |counts| counts.rounds as f64 + 2.0);
-    let mut actions = action_items(round);
+    let mut actions: Vec<_> = action_items(round)
+        .into_iter()
+        .filter(|action| !action.starts_with("a:first_kill="))
+        .collect();
     actions.sort_by(|left, right| {
         let left_count = context
             .and_then(|counts| counts.actions.get(left))
@@ -174,6 +188,7 @@ mod tests {
         Round {
             match_id: "test-match".to_owned(),
             map: "Ascent".to_owned(),
+            date: String::new(),
             number: 1,
             team: "Test".to_owned(),
             team_id: "test-id".to_owned(),
@@ -241,5 +256,20 @@ mod tests {
 
         assert_eq!(flags.len(), 1);
         assert_eq!(flags[0].round_index, 0);
+    }
+
+    #[test]
+    fn flags_drop_duplicate_map_unusual_set_and_match_rows() {
+        let first = round(Vec::new());
+        let mut duplicate = first.clone();
+        duplicate.number = 2;
+        let mut other_match = first.clone();
+        other_match.match_id = "other-match".to_owned();
+
+        let flags = flag(&[first, duplicate, other_match], 1.0);
+
+        assert_eq!(flags.len(), 2);
+        assert_eq!(flags[0].match_id, "test-match");
+        assert_eq!(flags[1].match_id, "other-match");
     }
 }

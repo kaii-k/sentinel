@@ -132,6 +132,7 @@ mod tests {
         let round = Round {
             match_id: "test-match".to_owned(),
             map: "Ascent".to_owned(),
+            date: String::new(),
             number: 1,
             team: "Test".to_owned(),
             team_id: "test-id".to_owned(),
@@ -175,6 +176,7 @@ mod tests {
         let round = Round {
             match_id: "test-match".to_owned(),
             map: "Ascent".to_owned(),
+            date: String::new(),
             number: 1,
             team: "Test".to_owned(),
             team_id: "test-id".to_owned(),
@@ -258,6 +260,7 @@ mod tests {
         let round = Round {
             match_id: "test-match".to_owned(),
             map: "Ascent".to_owned(),
+            date: String::new(),
             number: 1,
             team: "Blue".to_owned(),
             team_id: "blue-id".to_owned(),

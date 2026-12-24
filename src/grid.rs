@@ -589,6 +589,7 @@ fn round_for_team(
     Round {
         match_id: round.match_id.clone(),
         map: round.map.clone(),
+        date: String::new(),
         number: round.number.clamp(1, i64::from(u8::MAX)) as u8,
         team: team.name.clone(),
         team_id: team.id.clone(),

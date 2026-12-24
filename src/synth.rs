@@ -162,6 +162,7 @@ pub fn generate(team: &str, n_rounds: usize, seed: u64) -> Vec<Round> {
             Round {
                 match_id: match_id.clone(),
                 map: map.to_owned(),
+                date: String::new(),
                 number,
                 team: team.to_owned(),
                 team_id: team.to_owned(),

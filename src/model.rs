@@ -12,6 +12,8 @@ pub enum Side {
 pub struct Round {
     pub match_id: String,
     pub map: String,
+    #[serde(default)]
+    pub date: String,
     pub number: u8,
     pub team: String,
     #[serde(default)]
