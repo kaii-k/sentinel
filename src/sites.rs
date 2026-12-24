@@ -2,11 +2,11 @@
 
 use crate::model::{Event, Round};
 use anyhow::Context;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteModel {
     pub maps: HashMap<String, Vec<(f32, f32, char)>>,
 }

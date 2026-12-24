@@ -18,6 +18,8 @@ pub mod report;
 pub mod sites;
 pub mod synth;
 
+const SITE_MODEL_PATH: &str = "data/sites.json";
+
 #[derive(Debug, Parser)]
 #[command(name = "sentinel", about = "Scout VALORANT opponents using match data")]
 struct Cli {
@@ -31,6 +33,18 @@ enum Command {
     Teams {
         #[arg(long, default_value = "../grid-starter")]
         root: PathBuf,
+    },
+    /// Build and save site centroids from all GRID series.
+    BuildSites {
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+    },
+    /// Build a league-wide feature baseline from all GRID series.
+    League {
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+        #[arg(long, default_value = "data/league.json")]
+        out: PathBuf,
     },
     /// Ingest all GRID series involving a team.
     IngestAll {
@@ -97,6 +111,8 @@ enum Command {
         path: std::path::PathBuf,
         #[arg(long)]
         team: String,
+        #[arg(long)]
+        league: Option<PathBuf>,
         #[arg(long, default_value = "report.html")]
         out: std::path::PathBuf,
     },
@@ -125,6 +141,24 @@ fn main() -> Result<()> {
             for (team, count) in teams {
                 println!("{team}: {count} series");
             }
+        }
+        Command::BuildSites { root } => {
+            let mut rounds = parse_all_series(&root)?;
+            let site_model = sites::build(&rounds);
+            sites::assign(&mut rounds, &site_model);
+            save_site_model(&site_model)?;
+            print_site_centroids(&site_model, &rounds);
+        }
+        Command::League { root, out } => {
+            let started = Instant::now();
+            let mut rounds = parse_all_series(&root)?;
+            let site_model = build_and_save_site_model(&rounds)?;
+            sites::assign(&mut rounds, &site_model);
+            let league = league_rows(&rounds);
+            let json = serde_json::to_vec(&league).context("failed to serialize league data")?;
+            write_output(&out, &json)?;
+            println!("League rows: {}", league.len());
+            println!("Elapsed: {:.2} seconds", started.elapsed().as_secs_f64());
         }
         Command::IngestAll {
             root,
@@ -191,12 +225,16 @@ fn main() -> Result<()> {
                 }
             }
 
-            let site_model = sites::build(&all_rounds);
+            let site_model = match load_site_model()? {
+                Some(site_model) => site_model,
+                None => {
+                    let global_rounds = parse_all_series(&root)?;
+                    build_and_save_site_model(&global_rounds)?
+                }
+            };
+            warn_missing_site_maps(&all_rounds, &site_model);
             sites::assign(&mut all_rounds, &site_model);
             print_site_centroids(&site_model, &all_rounds);
-            let site_json =
-                serde_json::to_vec_pretty(&site_model).context("failed to serialize site model")?;
-            write_output(Path::new("data/sites.json"), &site_json)?;
 
             all_rounds.retain(|round| team_matches(&round.team, &team, team_contains));
             let maps: BTreeSet<String> = all_rounds.iter().map(|round| round.map.clone()).collect();
@@ -367,24 +405,65 @@ fn main() -> Result<()> {
                 .with_context(|| format!("failed to write {}", out.display()))?;
             println!("Anomaly detection completed in {:?}", started.elapsed());
         }
-        Command::Report { path, team, out } => {
+        Command::Report {
+            path,
+            team,
+            league,
+            out,
+        } => {
             let started = Instant::now();
+            let team = strip_seed_suffix(&team);
             let contents = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
             let rounds: Vec<model::Round> = serde_json::from_str(&contents)
                 .with_context(|| format!("failed to parse rounds from {}", path.display()))?;
+            let rounds: Vec<_> = rounds
+                .into_iter()
+                .filter(|round| round.team.eq_ignore_ascii_case(&team))
+                .collect();
+            if rounds.is_empty() {
+                anyhow::bail!(
+                    "no rounds found for report team {team:?} in {}",
+                    path.display()
+                );
+            }
 
             let transactions: Vec<Vec<String>> =
                 rounds.iter().map(features::round_to_items).collect();
             let itemsets = mining::frequent_itemsets(&transactions, 8, 4);
-            let rules: Vec<mining::Rule> = mining::rules(&itemsets, transactions.len(), 0.65, 1.2)
+            let league: Option<Vec<mining::LeagueRound>> = league
+                .map(|league_path| {
+                    let contents = std::fs::read_to_string(&league_path)
+                        .with_context(|| format!("failed to read {}", league_path.display()))?;
+                    serde_json::from_str(&contents)
+                        .with_context(|| format!("failed to parse {}", league_path.display()))
+                })
+                .transpose()?;
+            let candidates = if league.is_some() {
+                mining::rules_for_league(&itemsets, transactions.len(), 0.65, 1.2)
+            } else {
+                mining::rules(&itemsets, transactions.len(), 0.65, 1.2)
+            };
+            let candidates: Vec<_> = candidates
                 .into_iter()
                 .filter(|rule| rule.wilson_lower >= 0.5)
                 .collect();
+            let rules = if let Some(league) = &league {
+                mining::compare_to_league(candidates, league, &team)
+            } else {
+                candidates
+            };
             let signatures = mining::signatures(&rules);
             let flags = anomaly::flag(&rounds, 0.05);
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let page = report::render(&team, rounds.len(), &signatures, &flags, elapsed_ms);
+            let page = report::render(
+                &team,
+                &rounds,
+                &signatures,
+                &flags,
+                league.as_deref(),
+                elapsed_ms,
+            );
 
             std::fs::write(&out, page)
                 .with_context(|| format!("failed to write {}", out.display()))?;
@@ -445,6 +524,30 @@ fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
         });
     }
     Ok(rows)
+}
+
+fn parse_all_series(root: &Path) -> Result<Vec<model::Round>> {
+    let rows = read_series_rows(root)?;
+    let results: Vec<_> = rows
+        .par_iter()
+        .map(|row| {
+            let path = root.join(&row.file);
+            let parsed = grid::parse_series(&path, &row.series_id);
+            (row.series_id.clone(), path, parsed)
+        })
+        .collect();
+
+    let mut rounds = Vec::new();
+    for (series_id, path, result) in results {
+        match result {
+            Ok(parsed) => rounds.extend(parsed),
+            Err(error) => eprintln!(
+                "Warning: skipping series {series_id} at {}: {error:#}",
+                path.display()
+            ),
+        }
+    }
+    Ok(rounds)
 }
 
 fn parse_csv_record(line: &str) -> Result<Vec<String>> {
@@ -538,6 +641,58 @@ fn safe_filename(team: &str) -> String {
         .collect()
 }
 
+fn save_site_model(site_model: &sites::SiteModel) -> Result<()> {
+    let site_json =
+        serde_json::to_vec_pretty(site_model).context("failed to serialize site model")?;
+    write_output(Path::new(SITE_MODEL_PATH), &site_json)
+}
+
+fn league_rows(rounds: &[model::Round]) -> Vec<mining::LeagueRound> {
+    rounds
+        .iter()
+        .map(|round| mining::LeagueRound {
+            team: round.team.clone(),
+            items: features::round_to_items(round),
+        })
+        .collect()
+}
+
+fn load_site_model() -> Result<Option<sites::SiteModel>> {
+    let path = Path::new(SITE_MODEL_PATH);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&contents)
+        .with_context(|| format!("failed to parse {}", path.display()))
+        .map(Some)
+}
+
+fn build_and_save_site_model(rounds: &[model::Round]) -> Result<sites::SiteModel> {
+    let site_model = sites::build(rounds);
+    save_site_model(&site_model)?;
+    Ok(site_model)
+}
+
+fn warn_missing_site_maps(rounds: &[model::Round], site_model: &sites::SiteModel) {
+    let missing_maps: BTreeSet<_> = rounds
+        .iter()
+        .map(|round| round.map.as_str())
+        .filter(|round_map| {
+            !site_model
+                .maps
+                .keys()
+                .any(|model_map| model_map.eq_ignore_ascii_case(round_map))
+        })
+        .collect();
+    for map in missing_maps {
+        eprintln!(
+            "Warning: no site centroids for map {map:?} in {SITE_MODEL_PATH}; run build-sites to refresh the global model"
+        );
+    }
+}
+
 fn write_output(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path
         .parent()
@@ -584,9 +739,13 @@ fn print_site_centroids(model: &sites::SiteModel, rounds: &[model::Round]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{actual_anomaly_count, scheduled_since, series_matches_team, team_matches};
-    use crate::model::{Round, Side};
+    use super::{
+        actual_anomaly_count, league_rows, scheduled_since, series_matches_team, team_matches,
+    };
+    use crate::model::{Event, Round, Side};
+    use crate::sites::{SiteModel, assign};
     use chrono::NaiveDate;
+    use std::collections::HashMap;
 
     #[test]
     fn team_matching_is_exact_by_default_and_contains_when_requested() {
@@ -632,5 +791,39 @@ mod tests {
         ];
 
         assert_eq!(actual_anomaly_count(&rounds), 1);
+    }
+
+    #[test]
+    fn league_rows_include_site_labels_assigned_to_grid_plants() {
+        let mut rounds = vec![Round {
+            match_id: "match".to_owned(),
+            map: "Ascent".to_owned(),
+            number: 2,
+            team: "Blue".to_owned(),
+            team_id: "blue".to_owned(),
+            opponent: "Red".to_owned(),
+            side: Side::Attack,
+            score_diff: 0,
+            team_loadout: 3000,
+            events: vec![Event::Plant {
+                t: 20.0,
+                site: '?',
+                team: "blue".to_owned(),
+                x: 1.0,
+                y: 1.0,
+            }],
+            won: false,
+            pistol: false,
+            label: None,
+        }];
+        let site_model = SiteModel {
+            maps: HashMap::from([("Ascent".to_owned(), vec![(1.0, 1.0, 'A')])]),
+        };
+
+        assign(&mut rounds, &site_model);
+        let rows = league_rows(&rounds);
+
+        assert!(rows[0].items.contains(&"a:plant=A".to_owned()));
+        assert!(!rows[0].items.contains(&"a:plant=?".to_owned()));
     }
 }

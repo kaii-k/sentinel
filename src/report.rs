@@ -1,8 +1,11 @@
 //! Reporting for mined rules and anomalous rounds.
 
 use crate::anomaly::Flag;
-use crate::mining::Signature;
+use crate::features::round_to_items;
+use crate::mining::{LeagueRound, Signature, compare_rules};
+use crate::model::{Event, Round, Side};
 use maud::{PreEscaped, html};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const STYLE: &str = r#"
 :root { color-scheme: dark; --accent: #00AEEF; --bg: #0b1118; --panel: #121c27; --muted: #9aabba; --line: #263545; }
@@ -40,11 +43,13 @@ footer { border-top: 1px solid var(--line); padding-top: 18px; color: var(--mute
 /// Render a self-contained HTML scouting report.
 pub fn render(
     team: &str,
-    n_rounds: usize,
+    rounds: &[Round],
     signatures: &[Signature],
     flags: &[Flag],
+    league: Option<&[LeagueRound]>,
     elapsed_ms: f64,
 ) -> String {
+    let tendencies = map_tendencies(rounds, league, team);
     html! {
         (PreEscaped("<!DOCTYPE html>"))
         html lang="en" {
@@ -60,8 +65,52 @@ pub fn render(
                         div class="eyebrow" { "Sentinel · Valorant scouting" }
                         h1 { "SENTINEL — Scouting report: " (team) }
                         div class="meta" {
-                            span { (n_rounds) " rounds analyzed" }
+                            span { (rounds.len()) " rounds analyzed" }
                             span { "Generated in " (format!("{elapsed_ms:.1}")) " ms" }
+                        }
+                    }
+
+                    section aria-labelledby="map-tendencies-heading" {
+                        h2 id="map-tendencies-heading" { "Map tendencies (attack, non-pistol)" }
+                        @if tendencies.is_empty() {
+                            p class="muted" { "No maps have at least 10 attack, non-pistol rounds." }
+                        } @else {
+                            table {
+                                thead {
+                                    tr {
+                                        th scope="col" { "Map" }
+                                        th scope="col" { "Rounds" }
+                                        th scope="col" { "Site split" }
+                                        th scope="col" { "Median plant time" }
+                                        th scope="col" { "Fast exec %" }
+                                        th scope="col" { "Opening won %" }
+                                    }
+                                }
+                                tbody {
+                                    @for tendency in &tendencies {
+                                        tr {
+                                            td { (&tendency.map) }
+                                            td { (tendency.rounds) }
+                                            td { (site_split_label(tendency)) }
+                                            td {
+                                                @if let Some(time) = tendency.median_plant_time {
+                                                    (format!("{time:.1}s"))
+                                                } @else {
+                                                    "—"
+                                                }
+                                            }
+                                            td { (percentage_label(tendency.fast_exec_pct, tendency.league_fast_exec_pct)) }
+                                            td {
+                                                @if let Some(opening_won_pct) = tendency.opening_won_pct {
+                                                    (percentage_label(opening_won_pct, tendency.league_opening_won_pct))
+                                                } @else {
+                                                    "—"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -99,6 +148,10 @@ pub fn render(
                                                 (format!("{:.0}%", rule.wilson_lower * 100.0))
                                                 " · lift " (format!("{:.1}", rule.lift))
                                                 " · n=" (rule.support)
+                                                @if let Some(league_conf) = rule.league_conf {
+                                                    " · league " (format!("{:.0}%", league_conf * 100.0))
+                                                    " (" (rule.vs_league.map(multiplier_label).unwrap_or_else(|| "—".to_owned())) "×)"
+                                                }
                                             }
                                         }
                                     }
@@ -143,12 +196,230 @@ pub fn render(
                         }
                     }
 
-                    footer { "Generated by Sentinel · github.com/kaii-k/sentinel" }
+                    footer {
+                        "Generated by Sentinel · github.com/kaii-k/sentinel · Sites auto-detected by k-means on all GRID plants."
+                    }
                 }
             }
         }
     }
     .into_string()
+}
+
+#[derive(Debug, Default)]
+struct TendencyStats {
+    rounds: usize,
+    site_counts: BTreeMap<char, usize>,
+    planted_rounds: usize,
+    plant_times: Vec<f32>,
+    fast_exec_rounds: usize,
+    opening_duels: usize,
+    opening_won: usize,
+}
+
+impl TendencyStats {
+    fn record_items(&mut self, items: &[String]) {
+        self.rounds += 1;
+        if items.iter().any(|item| item == "a:exec_agents=4+") {
+            self.fast_exec_rounds += 1;
+        }
+        let won_opening = items.iter().any(|item| item.starts_with("a:first_kill="));
+        let lost_opening = items.iter().any(|item| item == "a:lost_opening");
+        if won_opening || lost_opening {
+            self.opening_duels += 1;
+            if won_opening {
+                self.opening_won += 1;
+            }
+        }
+    }
+
+    fn site_count(&self, site: char) -> usize {
+        self.site_counts.get(&site).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+struct MapTendency {
+    map: String,
+    rounds: usize,
+    site_split: Vec<(char, f64, Option<f64>)>,
+    median_plant_time: Option<f32>,
+    fast_exec_pct: f64,
+    league_fast_exec_pct: Option<f64>,
+    opening_won_pct: Option<f64>,
+    league_opening_won_pct: Option<f64>,
+}
+
+fn map_tendencies(
+    rounds: &[Round],
+    league: Option<&[LeagueRound]>,
+    report_team: &str,
+) -> Vec<MapTendency> {
+    let mut local: HashMap<String, TendencyStats> = HashMap::new();
+    for round in rounds
+        .iter()
+        .filter(|round| matches!(&round.side, Side::Attack) && !round.pistol)
+    {
+        let stats = local.entry(round.map.clone()).or_default();
+        stats.record_items(&round_to_items(round));
+        if let Some((site, time)) = first_plant(round) {
+            *stats.site_counts.entry(site).or_default() += 1;
+            stats.planted_rounds += 1;
+            stats.plant_times.push(time);
+        }
+    }
+
+    let mut league_maps: HashMap<String, TendencyStats> = HashMap::new();
+    if let Some(league) = league {
+        for round in league
+            .iter()
+            .filter(|round| !round.team.eq_ignore_ascii_case(report_team))
+        {
+            let Some(map) = item_value(&round.items, "c:map=") else {
+                continue;
+            };
+            if !round.items.iter().any(|item| item == "c:side=atk")
+                || round.items.iter().any(|item| item == "c:pistol")
+            {
+                continue;
+            }
+            let stats = league_maps.entry(map.to_owned()).or_default();
+            stats.record_items(&round.items);
+            if let Some(site) = item_value(&round.items, "a:plant=")
+                && site != "none"
+                && let Some(site) = site.chars().next()
+            {
+                *stats.site_counts.entry(site).or_default() += 1;
+                stats.planted_rounds += 1;
+            }
+        }
+    }
+
+    let mut tendencies: Vec<_> = local
+        .into_iter()
+        .filter(|(_, stats)| stats.rounds >= 10)
+        .map(|(map, mut stats)| {
+            let league_stats = league_maps.get(&map);
+            let sites: BTreeSet<char> = stats
+                .site_counts
+                .keys()
+                .chain(
+                    league_stats
+                        .into_iter()
+                        .flat_map(|stats| stats.site_counts.keys()),
+                )
+                .copied()
+                .collect();
+            let site_split = if stats.planted_rounds == 0 {
+                Vec::new()
+            } else {
+                sites
+                    .into_iter()
+                    .map(|site| {
+                        (
+                            site,
+                            percentage(stats.site_count(site), stats.planted_rounds),
+                            league_stats.and_then(|stats| {
+                                rate(stats.site_count(site), stats.planted_rounds)
+                            }),
+                        )
+                    })
+                    .collect()
+            };
+            stats.plant_times.sort_by(f32::total_cmp);
+            let median_plant_time = match stats.plant_times.len() {
+                0 => None,
+                len if len % 2 == 1 => Some(stats.plant_times[len / 2]),
+                len => Some((stats.plant_times[len / 2 - 1] + stats.plant_times[len / 2]) / 2.0),
+            };
+            MapTendency {
+                map,
+                rounds: stats.rounds,
+                site_split,
+                median_plant_time,
+                fast_exec_pct: percentage(stats.fast_exec_rounds, stats.rounds),
+                league_fast_exec_pct: league_stats
+                    .and_then(|stats| rate(stats.fast_exec_rounds, stats.rounds)),
+                opening_won_pct: rate(stats.opening_won, stats.opening_duels),
+                league_opening_won_pct: league_stats
+                    .and_then(|stats| rate(stats.opening_won, stats.opening_duels)),
+            }
+        })
+        .collect();
+    tendencies.sort_by(|left, right| {
+        right
+            .rounds
+            .cmp(&left.rounds)
+            .then_with(|| left.map.cmp(&right.map))
+    });
+    tendencies
+}
+
+fn first_plant(round: &Round) -> Option<(char, f32)> {
+    round
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Plant { t, site, team, .. }
+                if !team.is_empty()
+                    && (team.eq_ignore_ascii_case(&round.team_id)
+                        || team.eq_ignore_ascii_case(&round.team))
+                    && t.is_finite() =>
+            {
+                Some((*site, *t))
+            }
+            _ => None,
+        })
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+}
+
+fn item_value<'a>(items: &'a [String], prefix: &str) -> Option<&'a str> {
+    items.iter().find_map(|item| item.strip_prefix(prefix))
+}
+
+fn percentage(count: usize, total: usize) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        count as f64 * 100.0 / total as f64
+    }
+}
+
+fn rate(count: usize, total: usize) -> Option<f64> {
+    (total > 0).then(|| percentage(count, total))
+}
+
+fn site_split_label(tendency: &MapTendency) -> String {
+    if tendency.site_split.is_empty() {
+        return "—".to_owned();
+    }
+    tendency
+        .site_split
+        .iter()
+        .map(|(site, pct, league_pct)| format!("{site} {}", percentage_label(*pct, *league_pct)))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn percentage_label(pct: f64, league_pct: Option<f64>) -> String {
+    let mut label = format!("{pct:.0}%");
+    if let Some(league_pct) = league_pct {
+        let difference = pct - league_pct;
+        let arrow = if difference >= 0.0 { "▲" } else { "▼" };
+        label.push_str(&format!(
+            " (league {league_pct:.0}%, {arrow}{:.0}pp)",
+            difference.abs()
+        ));
+    }
+    label
+}
+
+fn multiplier_label(multiplier: f64) -> String {
+    if multiplier.is_infinite() {
+        "∞".to_owned()
+    } else {
+        format!("{multiplier:.1}")
+    }
 }
 
 fn signature_summary(signature: &Signature) -> String {
@@ -160,8 +431,7 @@ fn signature_summary(signature: &Signature) -> String {
         .collect::<Vec<_>>()
         .join(" · ");
     let mut ranked_actions: Vec<_> = signature.actions.iter().collect();
-    ranked_actions
-        .sort_by(|left, right| summary_rule_score(right).total_cmp(&summary_rule_score(left)));
+    ranked_actions.sort_by(|left, right| compare_rules(left, right));
     let actions = ranked_actions
         .iter()
         .take(2)
@@ -178,10 +448,6 @@ fn signature_summary(signature: &Signature) -> String {
     });
 
     format!("{conditions} → {actions} — {support}/{total} rounds")
-}
-
-fn summary_rule_score(rule: &crate::mining::Rule) -> f64 {
-    rule.wilson_lower * rule.lift.ln().max(0.0) + 0.0001 * rule.support as f64
 }
 
 fn condition_label(condition: &str) -> String {
@@ -259,9 +525,10 @@ fn agent_count_label(count: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_label, render, signature_summary};
+    use super::{action_label, map_tendencies, render, signature_summary};
     use crate::anomaly::Flag;
-    use crate::mining::{Rule, Signature};
+    use crate::mining::{LeagueRound, Rule, Signature};
+    use crate::model::{Event, Round, Side};
 
     #[test]
     fn action_labels_are_human_readable() {
@@ -288,6 +555,8 @@ mod tests {
                 confidence: 0.8,
                 lift: 1.5,
                 wilson_lower: 0.49,
+                league_conf: Some(0.55),
+                vs_league: Some(1.6),
             }],
             score: 1.0,
         };
@@ -300,12 +569,18 @@ mod tests {
             unusual: vec!["a:early_util=Raze".to_owned()],
         };
 
-        let page = render("<Rivals>", 12, &[signature], &[flag], 2.5);
+        let page = render("<Rivals>", &[], &[signature], &[flag], None, 2.5);
 
         assert!(page.contains("Scouting report: &lt;Rivals&gt;"));
         assert!(page.contains("Signatures"));
         assert!(page.contains("Anomalies — possible new or prepared strats"));
+        assert!(page.contains("Map tendencies (attack, non-pistol)"));
+        assert!(
+            page.find("Map tendencies").expect("tendencies section")
+                < page.find("Signatures").expect("signatures section")
+        );
         assert!(page.contains("Early util: Raze"));
+        assert!(page.contains("league 55% (1.6×)"));
         assert!(page.contains("SIGNATURE #1"));
         assert!(page.contains("Ascent · eco rounds → Plants B — 8/10 rounds"));
         assert!(page.contains("How to read this: worst-case = 95% lower bound on confidence"));
@@ -329,6 +604,8 @@ mod tests {
                     confidence: 1.0,
                     lift: 1.0,
                     wilson_lower: 0.8,
+                    league_conf: None,
+                    vs_league: None,
                 },
                 Rule {
                     conditions: vec![],
@@ -337,6 +614,8 @@ mod tests {
                     confidence: 1.0,
                     lift: 1.0,
                     wilson_lower: 0.8,
+                    league_conf: None,
+                    vs_league: None,
                 },
                 Rule {
                     conditions: vec![],
@@ -345,6 +624,8 @@ mod tests {
                     confidence: 0.625,
                     lift: 1.0,
                     wilson_lower: 0.5,
+                    league_conf: None,
+                    vs_league: None,
                 },
             ],
             score: 1.0,
@@ -369,10 +650,107 @@ mod tests {
             })
             .collect();
 
-        let page = render("Test", 12, &[], &flags, 1.0);
+        let page = render("Test", &[], &[], &flags, None, 1.0);
 
         assert!(page.contains("match-9"));
         assert!(!page.contains("match-10"));
         assert!(!page.contains("match-11"));
+    }
+
+    #[test]
+    fn map_tendencies_aggregate_eligible_rounds_and_league_rates() {
+        let mut rounds: Vec<_> = (0..10)
+            .map(|number| Round {
+                match_id: "match".to_owned(),
+                map: "Ascent".to_owned(),
+                number,
+                team: "Alpha".to_owned(),
+                team_id: "blue".to_owned(),
+                opponent: "Bravo".to_owned(),
+                side: Side::Attack,
+                score_diff: 0,
+                team_loadout: 3000,
+                events: Vec::new(),
+                won: false,
+                pistol: false,
+                label: None,
+            })
+            .collect();
+        for (index, round) in rounds.iter_mut().enumerate() {
+            if index < 4 {
+                round.events.push(Event::Plant {
+                    t: 10.0 + index as f32,
+                    site: 'A',
+                    team: "blue".to_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                });
+                for agent in 0..4 {
+                    round.events.push(Event::Ability {
+                        t: 10.0,
+                        player: format!("Player{agent}"),
+                        agent: format!("Agent{agent}"),
+                        ability: "Utility".to_owned(),
+                        team: "blue".to_owned(),
+                        x: 0.0,
+                        y: 0.0,
+                    });
+                }
+            } else if index == 4 {
+                round.events.push(Event::Plant {
+                    t: 20.0,
+                    site: 'B',
+                    team: "blue".to_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                });
+            }
+            if index < 5 {
+                round.events.push(Event::Kill {
+                    t: 5.0,
+                    killer: if index < 3 { "Alpha" } else { "Bravo" }.to_owned(),
+                    victim: "Victim".to_owned(),
+                    weapon: "Vandal".to_owned(),
+                    killer_team: if index < 3 { "blue" } else { "red" }.to_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                });
+            }
+        }
+        let league: Vec<_> = (0..10)
+            .map(|index| {
+                let mut items = vec!["c:map=Ascent".to_owned(), "c:side=atk".to_owned()];
+                items.push(if index < 5 {
+                    "a:plant=A".to_owned()
+                } else {
+                    "a:plant=B".to_owned()
+                });
+                if index < 2 {
+                    items.push("a:exec_agents=4+".to_owned());
+                }
+                if index < 4 {
+                    items.push("a:first_kill=Player".to_owned());
+                } else if index == 4 {
+                    items.push("a:lost_opening".to_owned());
+                }
+                LeagueRound {
+                    team: "League Team".to_owned(),
+                    items,
+                }
+            })
+            .collect();
+
+        let tendencies = map_tendencies(&rounds, Some(&league), "Alpha");
+
+        assert_eq!(tendencies.len(), 1);
+        let tendency = &tendencies[0];
+        assert_eq!(tendency.rounds, 10);
+        assert_eq!(tendency.site_split[0], ('A', 80.0, Some(50.0)));
+        assert_eq!(tendency.site_split[1], ('B', 20.0, Some(50.0)));
+        assert_eq!(tendency.median_plant_time, Some(12.0));
+        assert_eq!(tendency.fast_exec_pct, 40.0);
+        assert_eq!(tendency.league_fast_exec_pct, Some(20.0));
+        assert_eq!(tendency.opening_won_pct, Some(60.0));
+        assert_eq!(tendency.league_opening_won_pct, Some(80.0));
     }
 }

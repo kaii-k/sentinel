@@ -19,6 +19,17 @@ pub struct Rule {
     pub confidence: f64,
     pub lift: f64,
     pub wilson_lower: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub league_conf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vs_league: Option<f64>,
+}
+
+/// A team-perspective round in the compact league baseline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeagueRound {
+    pub team: String,
+    pub items: Vec<String>,
 }
 
 /// A group of behavioral rules sharing the same conditions.
@@ -31,6 +42,21 @@ pub struct Signature {
 
 /// Generate condition-to-action rules from frequent itemsets and their supports.
 pub fn rules(
+    itemsets: &[Itemset],
+    n_transactions: usize,
+    min_confidence: f64,
+    min_lift: f64,
+) -> Vec<Rule> {
+    prune_redundant_rules(rules_for_league(
+        itemsets,
+        n_transactions,
+        min_confidence,
+        min_lift,
+    ))
+}
+
+/// Generate rules without pruning near-duplicates before contextual filtering.
+pub fn rules_for_league(
     itemsets: &[Itemset],
     n_transactions: usize,
     min_confidence: f64,
@@ -102,10 +128,17 @@ pub fn rules(
                 confidence,
                 lift,
                 wilson_lower: wilson_lower(confidence, condition_support),
+                league_conf: None,
+                vs_league: None,
             });
         }
     }
 
+    candidates.sort_by(compare_rules);
+    candidates
+}
+
+fn prune_redundant_rules(candidates: Vec<Rule>) -> Vec<Rule> {
     let mut retained = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let redundant = candidates.iter().enumerate().any(|(other_index, other)| {
@@ -126,13 +159,52 @@ pub fn rules(
         }
     }
 
-    retained.sort_by(|left, right| {
-        rule_score(right)
-            .total_cmp(&rule_score(left))
-            .then_with(|| left.conditions.cmp(&right.conditions))
-            .then_with(|| left.action.cmp(&right.action))
-    });
+    retained.sort_by(compare_rules);
     retained
+}
+
+/// Attach comparisons against other teams and discard unsupported or common rules.
+pub fn compare_to_league(rules: Vec<Rule>, league: &[LeagueRound], report_team: &str) -> Vec<Rule> {
+    let eligible = rules
+        .into_iter()
+        .filter_map(|mut rule| {
+            let mut support = 0;
+            let mut action_support = 0;
+            for round in league
+                .iter()
+                .filter(|round| !round.team.eq_ignore_ascii_case(report_team))
+            {
+                if rule
+                    .conditions
+                    .iter()
+                    .all(|condition| round.items.contains(condition))
+                {
+                    support += 1;
+                    if round.items.contains(&rule.action) {
+                        action_support += 1;
+                    }
+                }
+            }
+            if support < 30 {
+                return None;
+            }
+
+            let league_conf = action_support as f64 / support as f64;
+            let vs_league = if league_conf == 0.0 {
+                f64::INFINITY
+            } else {
+                rule.confidence / league_conf
+            };
+            if vs_league < 1.25 {
+                return None;
+            }
+
+            rule.league_conf = Some(league_conf);
+            rule.vs_league = Some(vs_league);
+            Some(rule)
+        })
+        .collect();
+    prune_redundant_rules(eligible)
 }
 
 fn context_lift(
@@ -171,19 +243,36 @@ pub fn signatures(rules: &[Rule]) -> Vec<Signature> {
 
     let mut signatures: Vec<Signature> = groups
         .into_iter()
-        .map(|(conditions, actions)| Signature {
-            score: actions
-                .iter()
-                .map(rule_score)
-                .fold(f64::NEG_INFINITY, f64::max),
-            conditions,
-            actions,
+        .map(|(conditions, mut actions)| {
+            actions.sort_by(compare_rules);
+            Signature {
+                score: actions
+                    .iter()
+                    .map(rule_score)
+                    .fold(f64::NEG_INFINITY, f64::max),
+                conditions,
+                actions,
+            }
         })
         .collect();
     signatures.sort_by(|left, right| {
+        let left_best = left.actions.first();
+        let right_best = right.actions.first();
         right
             .score
             .total_cmp(&left.score)
+            .then_with(|| {
+                right_best
+                    .map(|rule| rule.wilson_lower)
+                    .unwrap_or_default()
+                    .total_cmp(&left_best.map(|rule| rule.wilson_lower).unwrap_or_default())
+            })
+            .then_with(|| {
+                right_best
+                    .map(|rule| rule.support)
+                    .unwrap_or_default()
+                    .cmp(&left_best.map(|rule| rule.support).unwrap_or_default())
+            })
             .then_with(|| left.conditions.cmp(&right.conditions))
     });
 
@@ -210,8 +299,29 @@ fn conditions_are_comparable(left: &[String], right: &[String]) -> bool {
         || right.iter().all(|condition| left.contains(condition))
 }
 
+pub(crate) fn compare_rules(left: &Rule, right: &Rule) -> std::cmp::Ordering {
+    rule_score(right)
+        .total_cmp(&rule_score(left))
+        .then_with(|| right.wilson_lower.total_cmp(&left.wilson_lower))
+        .then_with(|| right.support.cmp(&left.support))
+        .then_with(|| left.conditions.cmp(&right.conditions))
+        .then_with(|| left.action.cmp(&right.action))
+}
+
 fn rule_score(rule: &Rule) -> f64 {
-    rule.wilson_lower * rule.lift.ln().max(0.0) + 0.0001 * rule.support as f64
+    if let Some(vs_league) = rule.vs_league {
+        if vs_league.is_infinite() {
+            if rule.wilson_lower == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            rule.wilson_lower * vs_league.ln()
+        }
+    } else {
+        rule.wilson_lower * rule.lift.ln().max(0.0) + 0.0001 * rule.support as f64
+    }
 }
 
 fn wilson_lower(confidence: f64, n: usize) -> f64 {
@@ -422,7 +532,10 @@ fn mine(
 
 #[cfg(test)]
 mod tests {
-    use super::{Itemset, frequent_itemsets, rules, signatures};
+    use super::{
+        Itemset, LeagueRound, Rule, compare_to_league, frequent_itemsets, rules, rules_for_league,
+        signatures,
+    };
 
     fn classic_transactions() -> Vec<Vec<String>> {
         [
@@ -498,6 +611,103 @@ mod tests {
         assert!((rule.confidence - 0.75).abs() < 1e-10);
         assert!((rule.lift - 1.75).abs() < 1e-10);
         assert_eq!(rule.support, 3);
+    }
+
+    #[test]
+    fn league_comparison_uses_other_teams_and_computes_relative_confidence() {
+        let mut league: Vec<_> = (0..40)
+            .map(|index| LeagueRound {
+                team: "Other Team".to_owned(),
+                items: if index < 20 {
+                    vec!["c:eco".to_owned(), "a:plant=B".to_owned()]
+                } else {
+                    vec!["c:eco".to_owned()]
+                },
+            })
+            .collect();
+        league.extend((0..40).map(|_| LeagueRound {
+            team: "Report Team".to_owned(),
+            items: vec!["c:eco".to_owned(), "a:plant=B".to_owned()],
+        }));
+        let rule = Rule {
+            conditions: vec!["c:eco".to_owned()],
+            action: "a:plant=B".to_owned(),
+            support: 32,
+            confidence: 0.8,
+            lift: 1.5,
+            wilson_lower: 0.6,
+            league_conf: None,
+            vs_league: None,
+        };
+
+        let compared = compare_to_league(vec![rule], &league, "Report Team");
+
+        assert_eq!(compared.len(), 1);
+        assert_eq!(compared[0].league_conf, Some(0.5));
+        assert_eq!(compared[0].vs_league, Some(1.6));
+    }
+
+    #[test]
+    fn league_filter_runs_before_near_duplicate_pruning() {
+        let itemsets = vec![
+            Itemset {
+                items: vec!["c:eco".to_owned()],
+                support: 100,
+            },
+            Itemset {
+                items: vec!["c:map=Ascent".to_owned()],
+                support: 50,
+            },
+            Itemset {
+                items: vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()],
+                support: 50,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned()],
+                support: 90,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned(), "c:eco".to_owned()],
+                support: 80,
+            },
+            Itemset {
+                items: vec![
+                    "a:plant=B".to_owned(),
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                ],
+                support: 41,
+            },
+        ];
+        let league: Vec<_> = (0..120)
+            .map(|index| {
+                let mut items = vec!["c:eco".to_owned()];
+                if index < 30 {
+                    items.push("c:map=Ascent".to_owned());
+                }
+                if (30..107).contains(&index) {
+                    items.push("a:plant=B".to_owned());
+                }
+                LeagueRound {
+                    team: "Other Team".to_owned(),
+                    items,
+                }
+            })
+            .collect();
+
+        let candidates = rules_for_league(&itemsets, 100, 0.65, 0.0);
+        let eligible = compare_to_league(candidates, &league, "Report Team");
+
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(
+            eligible[0].conditions,
+            vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()]
+        );
+        assert!(
+            eligible[0]
+                .vs_league
+                .is_some_and(|ratio| ratio.is_infinite())
+        );
     }
 
     #[test]
@@ -662,6 +872,8 @@ mod tests {
                 confidence: 0.8,
                 lift: 1.5,
                 wilson_lower: 0.5,
+                league_conf: None,
+                vs_league: None,
             },
             super::Rule {
                 conditions: vec!["c:eco".to_owned()],
@@ -670,6 +882,8 @@ mod tests {
                 confidence: 0.7,
                 lift: 1.8,
                 wilson_lower: 0.6,
+                league_conf: None,
+                vs_league: None,
             },
         ];
 
@@ -690,6 +904,8 @@ mod tests {
                 confidence: 0.9,
                 lift: 4.0,
                 wilson_lower: 0.9,
+                league_conf: None,
+                vs_league: None,
             },
             super::Rule {
                 conditions: vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()],
@@ -698,6 +914,8 @@ mod tests {
                 confidence: 0.9,
                 lift: 2.0,
                 wilson_lower: 0.9,
+                league_conf: None,
+                vs_league: None,
             },
             super::Rule {
                 conditions: vec!["c:eco".to_owned()],
@@ -706,6 +924,8 @@ mod tests {
                 confidence: 0.6,
                 lift: 2.0,
                 wilson_lower: 0.6,
+                league_conf: None,
+                vs_league: None,
             },
             super::Rule {
                 conditions: vec![
@@ -718,6 +938,8 @@ mod tests {
                 confidence: 0.7,
                 lift: 1.5,
                 wilson_lower: 0.5,
+                league_conf: None,
+                vs_league: None,
             },
         ];
 
