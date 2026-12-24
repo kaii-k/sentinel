@@ -79,7 +79,7 @@ struct Envelope {
     #[serde(rename = "occurredAt", default)]
     occurred_at: String,
     #[serde(rename = "sequenceNumber", default)]
-    _sequence_number: u64,
+    _sequence_number: i64,
     #[serde(default)]
     events: Vec<GridEvent>,
 }
@@ -131,9 +131,11 @@ struct ActorGameState {
 #[derive(Debug, Default, Deserialize)]
 struct Position {
     #[serde(default)]
-    x: f32,
+    x: f64,
     #[serde(default)]
-    y: f32,
+    y: f64,
+    #[serde(rename = "z", default)]
+    _z: f64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -193,9 +195,9 @@ struct SeriesState {
 #[derive(Debug, Default, Deserialize)]
 struct GameState {
     #[serde(default)]
-    sequence: Option<u32>,
+    sequence: Option<i64>,
     #[serde(rename = "sequenceNumber", default)]
-    sequence_number: Option<u32>,
+    sequence_number: Option<i64>,
     #[serde(default)]
     map: MapState,
     #[serde(default)]
@@ -217,9 +219,11 @@ struct TeamState {
     #[serde(default)]
     side: String,
     #[serde(default)]
-    score: i32,
+    score: i64,
     #[serde(rename = "loadoutValue", default)]
-    loadout_value: u32,
+    loadout_value: i64,
+    #[serde(rename = "money", default)]
+    _money: i64,
     #[serde(default)]
     players: Vec<PlayerState>,
 }
@@ -243,13 +247,13 @@ struct TeamSnapshot {
     id: String,
     name: String,
     side: String,
-    score: i32,
-    loadout_value: u32,
+    score: i64,
+    loadout_value: i64,
 }
 
 #[derive(Debug, Clone)]
 struct GameSnapshot {
-    sequence: u32,
+    sequence: i64,
     map: String,
     teams: Vec<TeamSnapshot>,
 }
@@ -260,7 +264,7 @@ impl GameSnapshot {
         let sequence = game
             .sequence
             .or(game.sequence_number)
-            .unwrap_or(game_index as u32 + 1);
+            .unwrap_or(game_index as i64 + 1);
         let teams = game
             .teams
             .iter()
@@ -309,7 +313,7 @@ fn strip_seed_suffix(name: &str) -> String {
 struct RoundBuild {
     match_id: String,
     map: String,
-    number: u8,
+    number: i64,
     started_at: DateTime<FixedOffset>,
     teams: Vec<TeamSnapshot>,
     events: Vec<(usize, Event)>,
@@ -340,8 +344,8 @@ struct ParserState {
     players: HashMap<String, (String, String)>,
     rounds: Vec<RoundBuild>,
     current_round: Option<usize>,
-    current_game_key: Option<(String, u32)>,
-    round_number: u8,
+    current_game_key: Option<(String, i64)>,
+    round_number: i64,
     history: Vec<AppliedEvent>,
     next_token: usize,
 }
@@ -459,8 +463,8 @@ impl ParserState {
                     .clone()
                     .unwrap_or_default(),
                 killer_team: event.actor.state.team_id.clone(),
-                x: position.x,
-                y: position.y,
+                x: position.x as f32,
+                y: position.y as f32,
             }),
             "player-used-ability" => {
                 let (team, agent) = self
@@ -474,16 +478,16 @@ impl ParserState {
                     agent,
                     ability: event.target.id.clone(),
                     team,
-                    x: position.x,
-                    y: position.y,
+                    x: position.x as f32,
+                    y: position.y as f32,
                 })
             }
             "player-completed-plantBomb" => Some(Event::Plant {
                 t,
                 site: '?',
                 team: event.actor.state.team_id.clone(),
-                x: position.x,
-                y: position.y,
+                x: position.x as f32,
+                y: position.y as f32,
             }),
             _ => None,
         }
@@ -581,20 +585,17 @@ fn round_for_team(
     opponent: &TeamSnapshot,
     events: Vec<Event>,
 ) -> Round {
-    let score_diff = team
-        .score
-        .saturating_sub(opponent.score)
-        .clamp(i8::MIN as i32, i8::MAX as i32) as i8;
+    let score_diff = team.score.saturating_sub(opponent.score).clamp(-127, 127) as i8;
     Round {
         match_id: round.match_id.clone(),
         map: round.map.clone(),
-        number: round.number,
+        number: round.number.clamp(1, i64::from(u8::MAX)) as u8,
         team: team.name.clone(),
         team_id: team.id.clone(),
         opponent: opponent.name.clone(),
         side: parse_side(&team.side),
         score_diff,
-        team_loadout: team.loadout_value / 5,
+        team_loadout: team.loadout_value.max(0).min(i64::from(u32::MAX)) as u32 / 5,
         events,
         won: round
             .winner
@@ -622,13 +623,22 @@ fn event_time(event: &Event) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_series;
+    use super::{TeamState, parse_series};
     use crate::features::round_to_items;
     use crate::model::Event;
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn deserializes_negative_team_state_values() {
+        let team: TeamState = serde_json::from_str(r#"{"loadoutValue":-50,"money":-100}"#)
+            .expect("negative team values should deserialize");
+
+        assert_eq!(team.loadout_value, -50);
+        assert_eq!(team._money, -100);
+    }
 
     #[test]
     fn parses_compressed_series_with_undo_and_team_relative_opening_kill() {
