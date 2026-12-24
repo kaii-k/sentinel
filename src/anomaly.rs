@@ -30,6 +30,9 @@ pub struct Flag {
 pub fn build_baseline(rounds: &[Round]) -> Baseline {
     let mut baseline = Baseline::default();
     for round in rounds {
+        if !is_anomaly_round(round) {
+            continue;
+        }
         let context = baseline.contexts.entry(context_key(round)).or_default();
         context.rounds += 1;
         for action in action_items(round) {
@@ -84,18 +87,18 @@ pub fn surprise(baseline: &Baseline, round: &Round) -> f64 {
 fn action_weight(action: &str) -> f64 {
     if action.starts_with("a:first_kill=") {
         0.3
-    } else if action.starts_with("a:exec_agents=") {
+    } else if action == "a:exec_agents=4+" {
         1.5
-    } else if action.starts_with("a:plant=")
-        || matches!(action, "a:plant<40s" | "a:plant40-70s" | "a:plant>70s")
-    {
-        1.2
     } else {
         1.0
     }
 }
 
-/// Return the highest-scoring fraction of rounds, in descending score order.
+pub(crate) fn is_anomaly_round(round: &Round) -> bool {
+    matches!(&round.side, Side::Attack) && !round.pistol
+}
+
+/// Return the highest-scoring fraction of eligible rounds, in descending score order.
 pub fn flag(rounds: &[Round], top_fraction: f64) -> Vec<Flag> {
     if rounds.is_empty() || !top_fraction.is_finite() || top_fraction <= 0.0 {
         return Vec::new();
@@ -105,6 +108,7 @@ pub fn flag(rounds: &[Round], top_fraction: f64) -> Vec<Flag> {
     let mut flags: Vec<Flag> = rounds
         .iter()
         .enumerate()
+        .filter(|(_, round)| is_anomaly_round(round))
         .map(|(round_index, round)| Flag {
             round_index,
             map: round.map.clone(),
@@ -120,7 +124,7 @@ pub fn flag(rounds: &[Round], top_fraction: f64) -> Vec<Flag> {
             .total_cmp(&left.score)
             .then_with(|| left.round_index.cmp(&right.round_index))
     });
-    let count = ((rounds.len() as f64 * top_fraction.min(1.0)).ceil() as usize).max(1);
+    let count = ((flags.len() as f64 * top_fraction.min(1.0)).ceil() as usize).max(1);
     flags.truncate(count);
     flags
 }
@@ -163,7 +167,7 @@ fn context_key(round: &Round) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_weight, build_baseline, surprise};
+    use super::{action_weight, build_baseline, flag, surprise};
     use crate::model::{Event, Round, Side};
 
     fn round(events: Vec<Event>) -> Round {
@@ -220,8 +224,22 @@ mod tests {
     fn action_items_use_the_requested_weights() {
         assert_eq!(action_weight("a:first_kill=Jett1"), 0.3);
         assert_eq!(action_weight("a:exec_agents=4+"), 1.5);
-        assert_eq!(action_weight("a:plant=B"), 1.2);
-        assert_eq!(action_weight("a:plant<40s"), 1.2);
+        assert_eq!(action_weight("a:exec_agents=2-3"), 1.0);
+        assert_eq!(action_weight("a:plant=B"), 1.0);
         assert_eq!(action_weight("a:early_util=Raze"), 1.0);
+    }
+
+    #[test]
+    fn flags_only_include_attack_non_pistol_rounds() {
+        let attack = round(Vec::new());
+        let mut pistol = attack.clone();
+        pistol.pistol = true;
+        let mut defense = attack.clone();
+        defense.side = Side::Defense;
+
+        let flags = flag(&[attack, pistol, defense], 1.0);
+
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].round_index, 0);
     }
 }

@@ -92,7 +92,8 @@ pub fn rules(
         }
 
         let confidence = itemset_support as f64 / condition_support as f64;
-        let lift = confidence / (action_support as f64 / n_transactions as f64);
+        let global_lift = confidence / (action_support as f64 / n_transactions as f64);
+        let lift = context_lift(&conditions, action, confidence, &supports).unwrap_or(global_lift);
         if confidence >= min_confidence && lift >= min_lift {
             candidates.push(Rule {
                 conditions,
@@ -132,6 +133,30 @@ pub fn rules(
             .then_with(|| left.action.cmp(&right.action))
     });
     retained
+}
+
+fn context_lift(
+    conditions: &[String],
+    action: &str,
+    confidence: f64,
+    supports: &HashMap<Vec<String>, usize>,
+) -> Option<f64> {
+    let map = conditions
+        .iter()
+        .find(|condition| condition.starts_with("c:map="))?;
+    let side = conditions
+        .iter()
+        .find(|condition| condition.starts_with("c:side="))?;
+    let mut context = vec![map.clone(), side.clone()];
+    context.sort();
+    let context_support = *supports.get(&context)?;
+    context.push(action.to_owned());
+    context.sort();
+    let context_action_support = *supports.get(&context)?;
+    if context_support == 0 || context_action_support == 0 {
+        return None;
+    }
+    Some(confidence / (context_action_support as f64 / context_support as f64))
 }
 
 /// Group rules by their conditions, ranked by their strongest rule score.
@@ -473,6 +498,133 @@ mod tests {
         assert!((rule.confidence - 0.75).abs() < 1e-10);
         assert!((rule.lift - 1.75).abs() < 1e-10);
         assert_eq!(rule.support, 3);
+    }
+
+    #[test]
+    fn rules_use_map_and_side_baseline_for_contextual_lift() {
+        let itemsets = vec![
+            Itemset {
+                items: vec!["c:map=Ascent".to_owned(), "c:side=atk".to_owned()],
+                support: 8,
+            },
+            Itemset {
+                items: vec![
+                    "a:plant=B".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                support: 2,
+            },
+            Itemset {
+                items: vec![
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                support: 4,
+            },
+            Itemset {
+                items: vec![
+                    "a:plant=B".to_owned(),
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                support: 3,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned()],
+                support: 15,
+            },
+        ];
+
+        let generated = rules(&itemsets, 20, 0.0, 0.0);
+        let rule = generated
+            .iter()
+            .find(|rule| {
+                rule.action == "a:plant=B"
+                    && rule.conditions.len() == 3
+                    && rule.conditions.contains(&"c:eco".to_owned())
+            })
+            .expect("expected contextual plant rule");
+
+        assert!((rule.confidence - 0.75).abs() < 1e-10);
+        assert!((rule.lift - 3.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn contextual_lift_falls_back_to_global_when_baseline_is_missing() {
+        let itemsets = vec![
+            Itemset {
+                items: vec![
+                    "a:plant=B".to_owned(),
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                support: 3,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned()],
+                support: 10,
+            },
+            Itemset {
+                items: vec![
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                support: 4,
+            },
+        ];
+
+        let generated = rules(&itemsets, 20, 0.0, 0.0);
+        let rule = generated
+            .iter()
+            .find(|rule| rule.action == "a:plant=B")
+            .expect("expected a plant rule using global lift fallback");
+
+        assert!((rule.confidence - 0.75).abs() < 1e-10);
+        assert!((rule.lift - 1.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn rules_without_map_and_side_conditions_use_global_lift() {
+        let itemsets = vec![
+            Itemset {
+                items: vec!["c:eco".to_owned()],
+                support: 4,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned(), "c:eco".to_owned()],
+                support: 3,
+            },
+            Itemset {
+                items: vec!["a:plant=B".to_owned()],
+                support: 10,
+            },
+            Itemset {
+                items: vec!["c:map=Ascent".to_owned(), "c:side=atk".to_owned()],
+                support: 8,
+            },
+            Itemset {
+                items: vec![
+                    "a:plant=B".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
+                support: 2,
+            },
+        ];
+
+        let generated = rules(&itemsets, 20, 0.0, 0.0);
+        let rule = generated
+            .iter()
+            .find(|rule| rule.action == "a:plant=B" && rule.conditions == vec!["c:eco".to_owned()])
+            .expect("expected a rule using global lift");
+
+        assert!((rule.confidence - 0.75).abs() < 1e-10);
+        assert!((rule.lift - 1.5).abs() < 1e-10);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Command-line entry point for Sentinel.
 
 use anyhow::{Context, Result};
+use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -37,6 +38,10 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         team: String,
+        #[arg(long)]
+        team_contains: bool,
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        since: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
@@ -124,15 +129,36 @@ fn main() -> Result<()> {
         Command::IngestAll {
             root,
             team,
+            team_contains,
+            since,
             out,
             limit,
         } => {
             let started = Instant::now();
-            let team_filter = team.to_lowercase();
-            let mut selected: Vec<_> = read_series_rows(&root)?
-                .into_iter()
-                .filter(|row| row.teams.to_lowercase().contains(&team_filter))
-                .collect();
+            let since = since
+                .map(|date| {
+                    NaiveDate::parse_from_str(&date, "%Y-%m-%d").with_context(|| {
+                        format!("invalid --since date {date:?}; expected YYYY-MM-DD")
+                    })
+                })
+                .transpose()?;
+            let mut selected = Vec::new();
+            for row in read_series_rows(&root)? {
+                if !series_matches_team(&row.teams, &team, team_contains) {
+                    continue;
+                }
+                if let Some(since) = since {
+                    let scheduled_start = row.scheduled_start.as_deref().with_context(|| {
+                        format!("series {} has no scheduled_start date", row.series_id)
+                    })?;
+                    if !scheduled_since(scheduled_start, since).with_context(|| {
+                        format!("invalid scheduled_start for series {}", row.series_id)
+                    })? {
+                        continue;
+                    }
+                }
+                selected.push(row);
+            }
             if let Some(limit) = limit {
                 selected.truncate(limit);
             }
@@ -172,7 +198,7 @@ fn main() -> Result<()> {
                 serde_json::to_vec_pretty(&site_model).context("failed to serialize site model")?;
             write_output(Path::new("data/sites.json"), &site_json)?;
 
-            all_rounds.retain(|round| round.team.to_lowercase().contains(&team_filter));
+            all_rounds.retain(|round| team_matches(&round.team, &team, team_contains));
             let maps: BTreeSet<String> = all_rounds.iter().map(|round| round.map.clone()).collect();
             let output_path = out.unwrap_or_else(|| {
                 PathBuf::from(format!("data/rounds_{}.json", safe_filename(&team)))
@@ -313,10 +339,7 @@ fn main() -> Result<()> {
             }
 
             if rounds.iter().any(|round| round.label.is_some()) {
-                let actual_anomalies = rounds
-                    .iter()
-                    .filter(|round| round.label.as_deref() == Some("anomaly"))
-                    .count();
+                let actual_anomalies = actual_anomaly_count(&rounds);
                 let true_positives = flags
                     .iter()
                     .filter(|flag| rounds[flag.round_index].label.as_deref() == Some("anomaly"))
@@ -376,6 +399,7 @@ struct SeriesRow {
     series_id: String,
     teams: String,
     file: String,
+    scheduled_start: Option<String>,
 }
 
 fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
@@ -397,6 +421,7 @@ fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
     let series_id_column = column("series_id")?;
     let teams_column = column("teams")?;
     let file_column = column("file")?;
+    let scheduled_start_column = header.iter().position(|value| value == "scheduled_start");
     let mut rows = Vec::new();
 
     for (line_index, line) in lines.enumerate() {
@@ -414,6 +439,9 @@ fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
             series_id: field(series_id_column, "series_id")?.clone(),
             teams: field(teams_column, "teams")?.clone(),
             file: field(file_column, "file")?.clone(),
+            scheduled_start: scheduled_start_column
+                .and_then(|index| fields.get(index))
+                .cloned(),
         });
     }
     Ok(rows)
@@ -459,6 +487,43 @@ fn strip_seed_suffix(team: &str) -> String {
         return name.to_owned();
     }
     team.to_owned()
+}
+
+fn series_matches_team(teams: &str, filter: &str, contains: bool) -> bool {
+    if contains {
+        teams.to_lowercase().contains(&filter.to_lowercase())
+    } else {
+        teams
+            .split(" vs ")
+            .any(|team| team_matches(team, filter, false))
+    }
+}
+
+fn team_matches(team: &str, filter: &str, contains: bool) -> bool {
+    let team = strip_seed_suffix(team.trim());
+    if contains {
+        team.to_lowercase().contains(&filter.trim().to_lowercase())
+    } else {
+        team.eq_ignore_ascii_case(filter.trim())
+    }
+}
+
+fn scheduled_since(scheduled_start: &str, since: NaiveDate) -> Result<bool> {
+    let scheduled_date = scheduled_start
+        .get(..10)
+        .context("scheduled_start must begin with YYYY-MM-DD")?;
+    let scheduled_date = NaiveDate::parse_from_str(scheduled_date, "%Y-%m-%d")
+        .with_context(|| format!("invalid scheduled_start date {scheduled_start:?}"))?;
+    Ok(scheduled_date >= since)
+}
+
+fn actual_anomaly_count(rounds: &[model::Round]) -> usize {
+    rounds
+        .iter()
+        .filter(|round| {
+            round.label.as_deref() == Some("anomaly") && anomaly::is_anomaly_round(round)
+        })
+        .count()
 }
 
 fn safe_filename(team: &str) -> String {
@@ -514,5 +579,58 @@ fn print_site_centroids(model: &sites::SiteModel, rounds: &[model::Round]) {
             .collect::<Vec<_>>()
             .join("  ");
         println!("{map}: {summary}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{actual_anomaly_count, scheduled_since, series_matches_team, team_matches};
+    use crate::model::{Round, Side};
+    use chrono::NaiveDate;
+
+    #[test]
+    fn team_matching_is_exact_by_default_and_contains_when_requested() {
+        assert!(series_matches_team(
+            "Blue Team (2) vs Red",
+            "blue team",
+            false
+        ));
+        assert!(!series_matches_team("Blue Team (2) vs Red", "blue", false));
+        assert!(series_matches_team("Blue Team (2) vs Red", "blue", true));
+        assert!(team_matches("Blue Team (2)", "blue team", false));
+    }
+
+    #[test]
+    fn scheduled_start_filter_is_inclusive_for_dates_and_timestamps() {
+        let since = NaiveDate::from_ymd_opt(2025, 1, 2).expect("valid date");
+
+        assert!(scheduled_since("2025-01-02T10:00:00Z", since).expect("valid timestamp"));
+        assert!(!scheduled_since("2025-01-01", since).expect("valid date"));
+    }
+
+    #[test]
+    fn anomaly_recall_denominator_excludes_defense_and_pistol_rounds() {
+        let make_round = |side, pistol| Round {
+            match_id: "match".to_owned(),
+            map: "Ascent".to_owned(),
+            number: 2,
+            team: "Blue".to_owned(),
+            team_id: "blue".to_owned(),
+            opponent: "Red".to_owned(),
+            side,
+            score_diff: 0,
+            team_loadout: 0,
+            events: Vec::new(),
+            won: false,
+            pistol,
+            label: Some("anomaly".to_owned()),
+        };
+        let rounds = [
+            make_round(Side::Attack, false),
+            make_round(Side::Attack, true),
+            make_round(Side::Defense, false),
+        ];
+
+        assert_eq!(actual_anomaly_count(&rounds), 1);
     }
 }

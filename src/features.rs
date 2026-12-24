@@ -28,25 +28,27 @@ pub fn round_to_items(r: &Round) -> Vec<String> {
         "c:even".to_owned()
     });
 
-    let plant = r
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Plant { t, site, team, .. } if is_our_team(r, team) => Some((*t, *site)),
-            _ => None,
-        })
-        .min_by(|left, right| left.0.total_cmp(&right.0));
-    if let Some((time, site)) = plant {
-        items.push(format!("a:plant={site}"));
-        items.push(if time < 40.0 {
-            "a:plant<40s".to_owned()
-        } else if time <= 70.0 {
-            "a:plant40-70s".to_owned()
+    if matches!(&r.side, Side::Attack) {
+        let plant = r
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Plant { t, site, team, .. } if is_our_team(r, team) => Some((*t, *site)),
+                _ => None,
+            })
+            .min_by(|left, right| left.0.total_cmp(&right.0));
+        if let Some((time, site)) = plant {
+            items.push(format!("a:plant={site}"));
+            items.push(if time < 40.0 {
+                "a:plant<40s".to_owned()
+            } else if time <= 70.0 {
+                "a:plant40-70s".to_owned()
+            } else {
+                "a:plant>70s".to_owned()
+            });
         } else {
-            "a:plant>70s".to_owned()
-        });
-    } else {
-        items.push("a:plant=none".to_owned());
+            items.push("a:plant=none".to_owned());
+        }
     }
 
     if let Some((_, killer, killer_team)) = r
@@ -70,12 +72,20 @@ pub fn round_to_items(r: &Round) -> Vec<String> {
         }
     }
 
-    items.extend(r.events.iter().filter_map(|event| match event {
-        Event::Ability { t, agent, team, .. } if *t < 15.0 && is_our_team(r, team) => {
-            Some(format!("a:early_util={agent}"))
-        }
-        _ => None,
-    }));
+    let first_util = r
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Ability { t, team, .. } if is_our_team(r, team) => Some(*t),
+            _ => None,
+        })
+        .reduce(f32::min);
+    if first_util.is_some_and(|time| time < 5.0) {
+        items.push("a:first_util_t<5s".to_owned());
+    }
+    if !first_util.is_some_and(|time| time < 30.0) {
+        items.push("a:no_util_30s".to_owned());
+    }
     let exec_agents = r
         .events
         .iter()
@@ -87,14 +97,9 @@ pub fn round_to_items(r: &Round) -> Vec<String> {
         })
         .collect::<HashSet<_>>()
         .len();
-    items.push(format!(
-        "a:exec_agents={}",
-        match exec_agents {
-            0..=1 => "0-1",
-            2..=3 => "2-3",
-            _ => "4+",
-        }
-    ));
+    if exec_agents >= 4 {
+        items.push("a:exec_agents=4+".to_owned());
+    }
     items.push(if r.won {
         "a:won".to_owned()
     } else {
@@ -152,8 +157,17 @@ mod tests {
         assert!(items.iter().any(|item| item == "c:map=Ascent"));
         assert!(items.iter().any(|item| item == "a:plant=B"));
         assert!(items.iter().any(|item| item == "a:plant<40s"));
+        assert!(items.iter().any(|item| item == "a:no_util_30s"));
         assert!(is_condition("c:eco"));
         assert!(!is_condition("a:plant=B"));
+
+        let mut defense_round = round.clone();
+        defense_round.side = Side::Defense;
+        assert!(
+            round_to_items(&defense_round)
+                .iter()
+                .all(|item| !item.starts_with("a:plant"))
+        );
     }
 
     #[test]
@@ -234,6 +248,9 @@ mod tests {
                 .iter()
                 .any(|item| item == "a:exec_agents=4+")
         );
+        let items = round_to_items(&round);
+        assert!(items.iter().any(|item| item == "a:first_util_t<5s"));
+        assert!(!items.iter().any(|item| item.starts_with("a:early_util=")));
     }
 
     #[test]
@@ -313,8 +330,7 @@ mod tests {
         assert!(!items.iter().any(|item| item.starts_with("a:first_kill=")));
         assert!(items.contains(&"a:plant=B".to_owned()));
         assert!(!items.contains(&"a:plant=A".to_owned()));
-        assert!(items.contains(&"a:early_util=Jett".to_owned()));
-        assert!(!items.contains(&"a:early_util=Raze".to_owned()));
-        assert!(items.contains(&"a:exec_agents=0-1".to_owned()));
+        assert!(!items.iter().any(|item| item.starts_with("a:early_util=")));
+        assert!(!items.iter().any(|item| item.starts_with("a:exec_agents=")));
     }
 }

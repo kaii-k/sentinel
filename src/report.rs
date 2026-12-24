@@ -123,7 +123,7 @@ pub fn render(
                                     }
                                 }
                                 tbody {
-                                    @for flag in flags {
+                                    @for flag in flags.iter().take(10) {
                                         tr {
                                             td { (&flag.map) }
                                             td { (&flag.match_id) }
@@ -227,6 +227,8 @@ fn action_label(action: &str) -> String {
         "a:plant<40s" => "Plants before 0:40".to_owned(),
         "a:plant40-70s" => "Plants 0:40–1:10".to_owned(),
         "a:plant>70s" => "Plants after 1:10".to_owned(),
+        "a:first_util_t<5s" => "First team ability before 0:05".to_owned(),
+        "a:no_util_30s" => "No team ability before 0:30".to_owned(),
         "a:won" => "Round won".to_owned(),
         "a:lost" => "Round lost".to_owned(),
         _ => {
@@ -267,6 +269,11 @@ mod tests {
         assert_eq!(action_label("a:plant<40s"), "Plants before 0:40");
         assert_eq!(action_label("a:first_kill=Jett1"), "First kill: Jett1");
         assert_eq!(action_label("a:exec_agents=4+"), "4+ agents use util early");
+        assert_eq!(
+            action_label("a:first_util_t<5s"),
+            "First team ability before 0:05"
+        );
+        assert_eq!(action_label("a:no_util_30s"), "No team ability before 0:30");
         assert_eq!(action_label("a:early_util=Raze"), "Early util: Raze");
     }
 
@@ -347,5 +354,25 @@ mod tests {
             signature_summary(&signature),
             "Ascent · attack · eco rounds → Plants B, Plants before 0:40 — 16/16 rounds"
         );
+    }
+
+    #[test]
+    fn report_shows_only_the_first_ten_anomaly_flags() {
+        let flags: Vec<_> = (0..12)
+            .map(|index| Flag {
+                round_index: index,
+                map: "Ascent".to_owned(),
+                match_id: format!("match-{index}"),
+                number: index as u8,
+                score: 12.0 - index as f64,
+                unusual: Vec::new(),
+            })
+            .collect();
+
+        let page = render("Test", 12, &[], &flags, 1.0);
+
+        assert!(page.contains("match-9"));
+        assert!(!page.contains("match-10"));
+        assert!(!page.contains("match-11"));
     }
 }

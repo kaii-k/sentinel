@@ -7,3 +7,5 @@ stl-hackathon-2026-grid-starter/
 *.parquet
 *.sqlite
 *.duckdb
+report_*.html
+report_*.html
