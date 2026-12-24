@@ -95,7 +95,12 @@ fn action_weight(action: &str) -> f64 {
 }
 
 pub(crate) fn is_anomaly_round(round: &Round) -> bool {
-    matches!(&round.side, Side::Attack) && !round.pistol
+    matches!(&round.side, Side::Attack)
+        && !round.pistol
+        && round.events.iter().any(|event| match event {
+            crate::model::Event::Plant { team, .. } => is_our_team(round, team),
+            _ => false,
+        })
 }
 
 /// Return the highest-scoring fraction of eligible rounds, in descending score order.
@@ -145,7 +150,11 @@ fn rarest_actions(baseline: &Baseline, round: &Round) -> Vec<String> {
     let denominator = context.map_or(2.0, |counts| counts.rounds as f64 + 2.0);
     let mut actions: Vec<_> = action_items(round)
         .into_iter()
-        .filter(|action| !action.starts_with("a:first_kill="))
+        .filter(|action| {
+            action != "a:lost_opening"
+                && action != "a:plant=none"
+                && !action.starts_with("a:first_kill=")
+        })
         .collect();
     actions.sort_by(|left, right| {
         let left_count = context
@@ -171,6 +180,12 @@ fn action_items(round: &Round) -> Vec<String> {
         .collect()
 }
 
+fn is_our_team(round: &Round, event_team: &str) -> bool {
+    !event_team.is_empty()
+        && (event_team.eq_ignore_ascii_case(&round.team_id)
+            || event_team.eq_ignore_ascii_case(&round.team))
+}
+
 fn context_key(round: &Round) -> (String, String) {
     let side = match round.side {
         Side::Attack => "atk",
@@ -181,7 +196,7 @@ fn context_key(round: &Round) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{action_weight, build_baseline, flag, surprise};
+    use super::{action_weight, build_baseline, flag, is_anomaly_round, rarest_actions, surprise};
     use crate::model::{Event, Round, Side};
 
     fn round(events: Vec<Event>) -> Round {
@@ -246,21 +261,96 @@ mod tests {
 
     #[test]
     fn flags_only_include_attack_non_pistol_rounds() {
-        let attack = round(Vec::new());
+        let attack = round(vec![Event::Plant {
+            t: 30.0,
+            site: 'B',
+            team: "test-id".to_owned(),
+            x: 0.0,
+            y: 0.0,
+        }]);
         let mut pistol = attack.clone();
         pistol.pistol = true;
         let mut defense = attack.clone();
         defense.side = Side::Defense;
+        let mut opponent_plant = attack.clone();
+        opponent_plant.events[0] = Event::Plant {
+            t: 30.0,
+            site: 'B',
+            team: "other-id".to_owned(),
+            x: 0.0,
+            y: 0.0,
+        };
+        let no_plant = round(Vec::new());
 
-        let flags = flag(&[attack, pistol, defense], 1.0);
+        let flags = flag(&[attack, pistol, defense, opponent_plant, no_plant], 1.0);
 
         assert_eq!(flags.len(), 1);
         assert_eq!(flags[0].round_index, 0);
     }
 
     #[test]
+    fn flags_only_report_team_plants_and_exclude_non_tactical_items() {
+        let planted = round(vec![
+            Event::Plant {
+                t: 30.0,
+                site: 'B',
+                team: "test-id".to_owned(),
+                x: 0.0,
+                y: 0.0,
+            },
+            Event::Kill {
+                t: 5.0,
+                killer: "Jett".to_owned(),
+                killer_team: "test-id".to_owned(),
+                victim: "Other".to_owned(),
+                weapon: "Vandal".to_owned(),
+                x: 0.0,
+                y: 0.0,
+            },
+        ]);
+        let no_plant = round(Vec::new());
+        let lost_opening = round(vec![Event::Kill {
+            t: 5.0,
+            killer: "Other".to_owned(),
+            killer_team: "other-id".to_owned(),
+            victim: "Jett".to_owned(),
+            weapon: "Vandal".to_owned(),
+            x: 0.0,
+            y: 0.0,
+        }]);
+        let baseline = build_baseline(&[planted.clone()]);
+        let flags = flag(
+            &[planted.clone(), no_plant.clone(), lost_opening.clone()],
+            1.0,
+        );
+
+        assert_eq!(flags.len(), 1);
+        assert!(is_anomaly_round(&planted));
+        assert!(!is_anomaly_round(&no_plant));
+        assert!(!is_anomaly_round(&lost_opening));
+        for round in [&no_plant, &lost_opening] {
+            assert!(rarest_actions(&baseline, round).iter().all(|action| {
+                action != "a:lost_opening"
+                    && action != "a:plant=none"
+                    && !action.starts_with("a:first_kill=")
+            }));
+        }
+        assert!(flags[0].unusual.iter().all(|action| {
+            action != "a:lost_opening"
+                && action != "a:plant=none"
+                && !action.starts_with("a:first_kill=")
+        }));
+    }
+
+    #[test]
     fn flags_drop_duplicate_map_unusual_set_and_match_rows() {
-        let first = round(Vec::new());
+        let first = round(vec![Event::Plant {
+            t: 30.0,
+            site: 'B',
+            team: "test-id".to_owned(),
+            x: 0.0,
+            y: 0.0,
+        }]);
         let mut duplicate = first.clone();
         duplicate.number = 2;
         let mut other_match = first.clone();

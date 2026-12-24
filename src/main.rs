@@ -61,6 +61,19 @@ enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Ingest a team's GRID series and generate its scouting report in one step.
+    Scout {
+        #[arg(long)]
+        team: String,
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+        #[arg(long, default_value = "data/league.json")]
+        league: PathBuf,
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        since: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Ingest rounds stored as JSON.
     Ingest { path: std::path::PathBuf },
     /// Ingest one compressed GRID series feed.
@@ -175,75 +188,17 @@ fn main() -> Result<()> {
             limit,
         } => {
             let started = Instant::now();
-            let since = since
-                .map(|date| {
-                    NaiveDate::parse_from_str(&date, "%Y-%m-%d").with_context(|| {
-                        format!("invalid --since date {date:?}; expected YYYY-MM-DD")
-                    })
-                })
-                .transpose()?;
-            let mut selected = Vec::new();
-            for row in read_series_rows(&root)? {
-                if !series_matches_team(&row.teams, &team, team_contains) {
-                    continue;
-                }
-                if let Some(since) = since {
-                    let scheduled_start = row.scheduled_start.as_deref().with_context(|| {
-                        format!("series {} has no scheduled_start date", row.series_id)
-                    })?;
-                    if !scheduled_since(scheduled_start, since).with_context(|| {
-                        format!("invalid scheduled_start for series {}", row.series_id)
-                    })? {
-                        continue;
-                    }
-                }
-                selected.push(row);
-            }
+            let since = parse_since(since.as_deref())?;
+            let mut selected = select_series_rows(&root, &team, team_contains, since)?;
             if let Some(limit) = limit {
                 selected.truncate(limit);
             }
 
             let decompressed_bytes = AtomicU64::new(0);
-            let results: Vec<_> = selected
-                .par_iter()
-                .map(|row| {
-                    let path = root.join(&row.file);
-                    let parsed =
-                        grid::parse_series_with_counter(&path, &row.series_id, &decompressed_bytes);
-                    (
-                        row.series_id.clone(),
-                        path,
-                        row.scheduled_start.clone().unwrap_or_default(),
-                        parsed,
-                    )
-                })
-                .collect();
+            let (mut all_rounds, series_parsed) =
+                parse_series_rows_with_counter(&root, &selected, &decompressed_bytes);
 
-            let mut series_parsed = 0;
-            let mut all_rounds = Vec::new();
-            for (series_id, path, date, result) in results {
-                match result {
-                    Ok(mut rounds) => {
-                        series_parsed += 1;
-                        set_round_dates(&mut rounds, &date);
-                        all_rounds.extend(rounds);
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "Warning: skipping series {series_id} at {}: {error:#}",
-                            path.display()
-                        );
-                    }
-                }
-            }
-
-            let site_model = match load_site_model()? {
-                Some(site_model) => site_model,
-                None => {
-                    let global_rounds = parse_all_series(&root)?;
-                    build_and_save_site_model(&global_rounds)?
-                }
-            };
+            let site_model = load_or_build_site_model(&root, false)?;
             warn_missing_site_maps(&all_rounds, &site_model);
             sites::assign(&mut all_rounds, &site_model);
             print_site_centroids(&site_model, &all_rounds);
@@ -271,6 +226,48 @@ fn main() -> Result<()> {
             println!("Decompressed: {decompressed_gb:.3} GB");
             println!("Elapsed: {elapsed_seconds:.2} seconds");
             println!("Throughput: {throughput:.3} GB/s");
+        }
+        Command::Scout {
+            team,
+            root,
+            league,
+            since,
+            out,
+        } => {
+            let started = Instant::now();
+            let team = strip_seed_suffix(&team);
+            let since = parse_since(since.as_deref())?;
+            let selected = select_series_rows(&root, &team, false, since)?;
+            let decompressed_bytes = AtomicU64::new(0);
+            let (mut rounds, series_parsed) =
+                parse_series_rows_with_counter(&root, &selected, &decompressed_bytes);
+            rounds.retain(|round| team_matches(&round.team, &team, false));
+            if rounds.is_empty() {
+                anyhow::bail!("no rounds found for team {team:?} under {}", root.display());
+            }
+
+            let site_model = load_or_build_site_model(&root, true)?;
+            warn_missing_site_maps(&rounds, &site_model);
+            sites::assign(&mut rounds, &site_model);
+
+            let league = load_league_with_hint(&league, &root)?;
+            let page = render_report(&team, &rounds, league.as_deref(), started);
+            let out = out.unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "report_{}.html",
+                    safe_filename(&team).to_ascii_lowercase()
+                ))
+            });
+            write_output(&out, page.as_bytes())?;
+
+            let elapsed_seconds = started.elapsed().as_secs_f64();
+            let decompressed_gb =
+                decompressed_bytes.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+            println!(
+                "Scouted {team}: {series_parsed} series, {} rounds, {decompressed_gb:.3} GB in {elapsed_seconds:.2} s -> {}",
+                rounds.len(),
+                out.display()
+            );
         }
         Command::Ingest { path } => {
             let contents = std::fs::read_to_string(&path)
@@ -440,9 +437,6 @@ fn main() -> Result<()> {
                 );
             }
 
-            let transactions: Vec<Vec<String>> =
-                rounds.iter().map(features::round_to_items).collect();
-            let itemsets = mining::frequent_itemsets(&transactions, 8, 4);
             let league: Option<Vec<mining::LeagueRound>> = league
                 .map(|league_path| {
                     let contents = std::fs::read_to_string(&league_path)
@@ -451,31 +445,7 @@ fn main() -> Result<()> {
                         .with_context(|| format!("failed to parse {}", league_path.display()))
                 })
                 .transpose()?;
-            let candidates = if league.is_some() {
-                mining::rules_for_league(&itemsets, transactions.len(), 0.65, 1.2)
-            } else {
-                mining::rules(&itemsets, transactions.len(), 0.65, 1.2)
-            };
-            let candidates: Vec<_> = candidates
-                .into_iter()
-                .filter(|rule| rule.wilson_lower >= 0.5)
-                .collect();
-            let rules = if let Some(league) = &league {
-                mining::compare_to_league(candidates, league, &team)
-            } else {
-                candidates
-            };
-            let signatures = mining::signatures(&rules);
-            let flags = anomaly::flag(&rounds, 0.05);
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let page = report::render(
-                &team,
-                &rounds,
-                &signatures,
-                &flags,
-                league.as_deref(),
-                elapsed_ms,
-            );
+            let page = render_report(&team, &rounds, league.as_deref(), started);
 
             std::fs::write(&out, page)
                 .with_context(|| format!("failed to write {}", out.display()))?;
@@ -538,16 +508,47 @@ fn read_series_rows(root: &Path) -> Result<Vec<SeriesRow>> {
     Ok(rows)
 }
 
-fn parse_all_series(root: &Path) -> Result<Vec<model::Round>> {
-    let decompressed_bytes = AtomicU64::new(0);
-    parse_all_series_with_counter(root, &decompressed_bytes).map(|(rounds, _)| rounds)
+fn parse_since(value: Option<&str>) -> Result<Option<NaiveDate>> {
+    value
+        .map(|date| {
+            NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .with_context(|| format!("invalid --since date {date:?}; expected YYYY-MM-DD"))
+        })
+        .transpose()
 }
 
-fn parse_all_series_with_counter(
+fn select_series_rows(
     root: &Path,
+    team: &str,
+    team_contains: bool,
+    since: Option<NaiveDate>,
+) -> Result<Vec<SeriesRow>> {
+    let mut selected = Vec::new();
+    for row in read_series_rows(root)? {
+        if !series_matches_team(&row.teams, team, team_contains) {
+            continue;
+        }
+        if let Some(since) = since {
+            let scheduled_start = row
+                .scheduled_start
+                .as_deref()
+                .with_context(|| format!("series {} has no scheduled_start date", row.series_id))?;
+            if !scheduled_since(scheduled_start, since)
+                .with_context(|| format!("invalid scheduled_start for series {}", row.series_id))?
+            {
+                continue;
+            }
+        }
+        selected.push(row);
+    }
+    Ok(selected)
+}
+
+fn parse_series_rows_with_counter(
+    root: &Path,
+    rows: &[SeriesRow],
     decompressed_bytes: &AtomicU64,
-) -> Result<(Vec<model::Round>, usize)> {
-    let rows = read_series_rows(root)?;
+) -> (Vec<model::Round>, usize) {
     let results: Vec<_> = rows
         .par_iter()
         .map(|row| {
@@ -577,7 +578,52 @@ fn parse_all_series_with_counter(
             ),
         }
     }
-    Ok((rounds, series_parsed))
+    (rounds, series_parsed)
+}
+
+fn render_report(
+    team: &str,
+    rounds: &[model::Round],
+    league: Option<&[mining::LeagueRound]>,
+    started: Instant,
+) -> String {
+    let transactions: Vec<Vec<String>> = rounds.iter().map(features::round_to_items).collect();
+    let itemsets = mining::frequent_itemsets(&transactions, 8, 4);
+    let candidates = if league.is_some() {
+        mining::rules_for_league(&itemsets, transactions.len(), 0.65, 1.2)
+    } else {
+        mining::rules(&itemsets, transactions.len(), 0.65, 1.2)
+    };
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|rule| rule.wilson_lower >= 0.5)
+        .collect();
+    let rules = if let Some(league) = league {
+        mining::compare_to_league(candidates, league, team)
+    } else {
+        candidates
+    };
+    let signatures = mining::signatures(&rules);
+    let flags = anomaly::flag(rounds, 0.05);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    report::render(team, rounds, &signatures, &flags, league, elapsed_ms)
+}
+
+fn parse_all_series(root: &Path) -> Result<Vec<model::Round>> {
+    let decompressed_bytes = AtomicU64::new(0);
+    parse_all_series_with_counter(root, &decompressed_bytes).map(|(rounds, _)| rounds)
+}
+
+fn parse_all_series_with_counter(
+    root: &Path,
+    decompressed_bytes: &AtomicU64,
+) -> Result<(Vec<model::Round>, usize)> {
+    let rows = read_series_rows(root)?;
+    Ok(parse_series_rows_with_counter(
+        root,
+        &rows,
+        decompressed_bytes,
+    ))
 }
 
 fn set_round_dates(rounds: &mut [model::Round], date: &str) {
@@ -741,6 +787,37 @@ fn load_site_model() -> Result<Option<sites::SiteModel>> {
         .map(Some)
 }
 
+fn load_or_build_site_model(root: &Path, print_missing_hint: bool) -> Result<sites::SiteModel> {
+    if let Some(site_model) = load_site_model()? {
+        return Ok(site_model);
+    }
+    if print_missing_hint {
+        eprintln!(
+            "Missing {SITE_MODEL_PATH}; building it automatically. To rebuild it explicitly, run: sentinel build-sites --root {}",
+            root.display()
+        );
+    }
+    let global_rounds = parse_all_series(root)?;
+    build_and_save_site_model(&global_rounds)
+}
+
+fn load_league_with_hint(path: &Path, root: &Path) -> Result<Option<Vec<mining::LeagueRound>>> {
+    if !path.exists() {
+        eprintln!(
+            "Missing {}. Build it with: sentinel league --root {} --out {}",
+            path.display(),
+            root.display(),
+            path.display()
+        );
+        return Ok(None);
+    }
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&contents)
+        .with_context(|| format!("failed to parse {}", path.display()))
+        .map(Some)
+}
+
 fn build_and_save_site_model(rounds: &[model::Round]) -> Result<sites::SiteModel> {
     let site_model = sites::build(rounds);
     save_site_model(&site_model)?;
@@ -852,7 +929,13 @@ mod tests {
             side,
             score_diff: 0,
             team_loadout: 0,
-            events: Vec::new(),
+            events: vec![Event::Plant {
+                t: 30.0,
+                site: 'B',
+                team: "blue".to_owned(),
+                x: 0.0,
+                y: 0.0,
+            }],
             won: false,
             pistol,
             label: Some("anomaly".to_owned()),
@@ -861,6 +944,11 @@ mod tests {
             make_round(Side::Attack, false),
             make_round(Side::Attack, true),
             make_round(Side::Defense, false),
+            {
+                let mut no_plant = make_round(Side::Attack, false);
+                no_plant.events.clear();
+                no_plant
+            },
         ];
 
         assert_eq!(actual_anomaly_count(&rounds), 1);

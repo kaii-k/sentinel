@@ -241,6 +241,13 @@ fn context_lift(
 pub fn signatures(rules: &[Rule]) -> Vec<Signature> {
     let mut groups: HashMap<Vec<String>, Vec<Rule>> = HashMap::new();
     for rule in rules {
+        if !rule
+            .conditions
+            .iter()
+            .any(|condition| condition.starts_with("c:side="))
+        {
+            continue;
+        }
         groups
             .entry(rule.conditions.clone())
             .or_default()
@@ -583,6 +590,33 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn signatures_require_a_side_condition() {
+        let make_rule = |conditions: Vec<&str>| Rule {
+            conditions: conditions.into_iter().map(str::to_owned).collect(),
+            action: "a:plant=B".to_owned(),
+            support: 10,
+            confidence: 0.8,
+            lift: 1.5,
+            wilson_lower: 0.6,
+            league_conf: None,
+            vs_league: None,
+        };
+
+        let signatures = signatures(&[
+            make_rule(vec!["c:map=Ascent", "c:eco"]),
+            make_rule(vec!["c:map=Ascent", "c:side=atk"]),
+        ]);
+
+        assert_eq!(signatures.len(), 1);
+        assert!(
+            signatures[0]
+                .conditions
+                .iter()
+                .any(|condition| condition.starts_with("c:side="))
+        );
+    }
+
     fn has_itemset(itemsets: &[Itemset], expected: &[&str], support: usize) -> bool {
         let mut expected: Vec<&str> = expected.to_vec();
         expected.sort_unstable();
@@ -902,7 +936,7 @@ mod tests {
     fn signatures_group_matching_conditions_and_use_the_best_rule_score() {
         let generated = vec![
             super::Rule {
-                conditions: vec!["c:eco".to_owned()],
+                conditions: vec!["c:eco".to_owned(), "c:side=atk".to_owned()],
                 action: "a:plant=B".to_owned(),
                 support: 8,
                 confidence: 0.8,
@@ -912,7 +946,7 @@ mod tests {
                 vs_league: None,
             },
             super::Rule {
-                conditions: vec!["c:eco".to_owned()],
+                conditions: vec!["c:eco".to_owned(), "c:side=atk".to_owned()],
                 action: "a:plant<40s".to_owned(),
                 support: 7,
                 confidence: 0.7,
@@ -934,7 +968,11 @@ mod tests {
     fn signatures_drop_lower_ranked_comparable_groups_with_covered_actions() {
         let rules = vec![
             super::Rule {
-                conditions: vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()],
+                conditions: vec![
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
                 action: "a:plant=B".to_owned(),
                 support: 16,
                 confidence: 0.9,
@@ -944,7 +982,11 @@ mod tests {
                 vs_league: None,
             },
             super::Rule {
-                conditions: vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()],
+                conditions: vec![
+                    "c:eco".to_owned(),
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                ],
                 action: "a:plant<40s".to_owned(),
                 support: 16,
                 confidence: 0.9,
@@ -954,7 +996,7 @@ mod tests {
                 vs_league: None,
             },
             super::Rule {
-                conditions: vec!["c:eco".to_owned()],
+                conditions: vec!["c:eco".to_owned(), "c:side=atk".to_owned()],
                 action: "a:plant=B".to_owned(),
                 support: 18,
                 confidence: 0.6,
@@ -984,7 +1026,11 @@ mod tests {
         assert_eq!(grouped.len(), 1);
         assert_eq!(
             grouped[0].conditions,
-            vec!["c:eco".to_owned(), "c:map=Ascent".to_owned()]
+            vec![
+                "c:eco".to_owned(),
+                "c:map=Ascent".to_owned(),
+                "c:side=atk".to_owned()
+            ]
         );
     }
 }
