@@ -18,9 +18,11 @@ pub mod model;
 pub mod report;
 pub mod sites;
 pub mod synth;
+pub mod zeroday;
 
 const SITE_MODEL_PATH: &str = "data/sites.json";
 const SHRINKAGE_PATH: &str = "data/shrinkage.json";
+const ZERODAY_PATH: &str = "data/zeroday.json";
 
 #[derive(Debug, Parser)]
 #[command(name = "sentinel", about = "Scout VALORANT opponents using match data")]
@@ -57,6 +59,20 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         horizon: usize,
         #[arg(long, default_value = "data/backtest.json")]
+        out: PathBuf,
+    },
+    /// Evaluate anomaly-flagged plays against their future reuse.
+    #[command(name = "zeroday")]
+    ZeroDay {
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        horizon: usize,
+        #[arg(long, default_value_t = 0.10)]
+        top: f64,
+        #[arg(long, default_value_t = 2)]
+        min_prior_games: usize,
+        #[arg(long, default_value = "data/zeroday.json")]
         out: PathBuf,
     },
     /// Ingest all GRID series involving a team.
@@ -224,6 +240,43 @@ fn main() -> Result<()> {
                 "Backtest: {series_parsed} series, {} teams, {} test games (horizon {horizon}) in {:.2} s -> {}",
                 report.teams,
                 report.test_games,
+                started.elapsed().as_secs_f64(),
+                out.display()
+            );
+        }
+        Command::ZeroDay {
+            root,
+            horizon,
+            top,
+            min_prior_games,
+            out,
+        } => {
+            if horizon == 0 {
+                anyhow::bail!("--horizon must be at least 1");
+            }
+            if !(top > 0.0 && top <= 1.0) {
+                anyhow::bail!("--top must be greater than 0 and at most 1");
+            }
+            let started = Instant::now();
+            let site_model = load_site_model()?.with_context(|| {
+                format!(
+                    "missing {SITE_MODEL_PATH}; build it with: sentinel build-sites --root {}",
+                    root.display()
+                )
+            })?;
+            let decompressed_bytes = AtomicU64::new(0);
+            let (mut rounds, series_parsed) =
+                parse_all_series_with_counter(&root, &decompressed_bytes)?;
+            sites::assign(&mut rounds, &site_model);
+            let report = zeroday::run(&rounds, horizon, top, min_prior_games);
+            zeroday::print_table(&report);
+            let json = serde_json::to_vec_pretty(&report)
+                .context("failed to serialize zero-day report")?;
+            write_output(&out, &json)?;
+            println!(
+                "Zero-day: {series_parsed} series, {} teams, {} test games in {:.2} s -> {}",
+                report.teams,
+                report.evaluated_games,
                 started.elapsed().as_secs_f64(),
                 out.display()
             );
@@ -656,7 +709,8 @@ fn render_report(
     let flags = anomaly::flag(rounds, 0.05);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let shrinkage = load_shrinkage_config()?;
-    Ok(report::render_with_shrinkage(
+    let zero_day = load_zero_day_report()?;
+    Ok(report::render_with_zero_day(
         team,
         rounds,
         &signatures,
@@ -664,7 +718,18 @@ fn render_report(
         league,
         elapsed_ms,
         shrinkage.as_ref(),
+        zero_day.as_ref(),
     ))
+}
+
+fn load_zero_day_report() -> Result<Option<zeroday::ZeroDayReport>> {
+    match std::fs::read_to_string(ZERODAY_PATH) {
+        Ok(contents) => serde_json::from_str(&contents)
+            .with_context(|| format!("failed to parse {ZERODAY_PATH}"))
+            .map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {ZERODAY_PATH}")),
+    }
 }
 
 fn load_shrinkage_config() -> Result<Option<backtest::ShrinkageConfig>> {

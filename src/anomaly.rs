@@ -28,6 +28,12 @@ pub struct Flag {
 
 /// Count action-item occurrences independently for each map and side.
 pub fn build_baseline(rounds: &[Round]) -> Baseline {
+    build_baseline_from_refs(rounds.iter())
+}
+
+pub(crate) fn build_baseline_from_refs<'a>(
+    rounds: impl IntoIterator<Item = &'a Round>,
+) -> Baseline {
     let mut baseline = Baseline::default();
     for round in rounds {
         if !is_anomaly_round(round) {

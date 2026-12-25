@@ -5,8 +5,10 @@ use crate::backtest::ShrinkageConfig;
 use crate::features::round_to_items;
 use crate::mining::{LeagueRound, Signature, compare_rules};
 use crate::model::{Event, Round, Side};
+use crate::zeroday::ZeroDayReport;
+use chrono::NaiveDate;
 use maud::{Markup, PreEscaped, html};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const STYLE: &str = r#"
 :root { color-scheme: dark; --accent: #00AEEF; --bg: #0b1118; --panel: #121c27; --muted: #9aabba; --line: #263545; }
@@ -64,10 +66,26 @@ pub fn render_with_shrinkage(
     elapsed_ms: f64,
     shrinkage: Option<&ShrinkageConfig>,
 ) -> String {
+    render_with_zero_day(
+        team, rounds, signatures, flags, league, elapsed_ms, shrinkage, None,
+    )
+}
+
+pub fn render_with_zero_day(
+    team: &str,
+    rounds: &[Round],
+    signatures: &[Signature],
+    flags: &[Flag],
+    league: Option<&[LeagueRound]>,
+    elapsed_ms: f64,
+    shrinkage: Option<&ShrinkageConfig>,
+    zero_day: Option<&ZeroDayReport>,
+) -> String {
     let shrinkage = shrinkage.filter(|config| config.held_out_games > 0);
     let tendencies = map_tendencies(rounds, league, team, shrinkage);
     let takeaways = map_takeaways(&tendencies, shrinkage.is_some() && league.is_some());
     let usual = usual_summaries(rounds);
+    let new_plays = new_play_rows(rounds, league, team, zero_day);
     let date_range = date_range(rounds);
     let series_count = series_count(rounds);
     html! {
@@ -204,34 +222,74 @@ pub fn render_with_shrinkage(
                         }
                     }
 
-                    section aria-labelledby="anomalies-heading" {
-                        h2 id="anomalies-heading" { "Anomalies — possible new or prepared strats" }
-                        @if flags.is_empty() {
-                            p class="muted" { "No anomaly flags were produced." }
+                    section aria-labelledby="new-plays-heading" {
+                        h2 id="new-plays-heading" { "New this match" }
+                        @if new_plays.is_empty() {
+                            p class="muted" { "No new plays in the most recent game on each map." }
                         } @else {
                             table {
                                 thead {
                                     tr {
                                         th scope="col" { "Map" }
-                                        th scope="col" { "Usually" }
-                                        th scope="col" { "Match" }
-                                        th scope="col" { "Round" }
-                                        th scope="col" { "Score" }
-                                        th scope="col" { "Unusual actions" }
+                                        th scope="col" { "New play" }
+                                        th scope="col" { "Rounds" }
                                     }
                                 }
                                 tbody {
-                                    @for flag in flags.iter().take(10) {
+                                    @for play in &new_plays {
                                         tr {
-                                            td { (capitalize_map(&flag.map)) }
-                                            td { (usual.get(&map_key(&flag.map)).map(String::as_str).unwrap_or("—")) }
-                                            td { (&flag.match_id) }
-                                            td { "R" (flag.number) }
-                                            td { (format!("{:.2}", flag.score)) }
                                             td {
-                                                div class="unusual" {
-                                                    @for item in flag.unusual.iter().filter(|item| !item.starts_with("a:first_kill=")) {
-                                                        span class="chip" { (action_label(item)) }
+                                                (capitalize_map(&play.map))
+                                            }
+                                            td {
+                                                (play_label(&play.key))
+                                                " — new · league "
+                                                (play.league_prevalence.map_or_else(|| "—".to_owned(), |rate| format!("{:.0}%", rate * 100.0)))
+                                                " · comes back "
+                                                (play.comeback_rate.map_or_else(|| "—".to_owned(), |rate| format!("{:.0}%", rate * 100.0)))
+                                                " of the time"
+                                            }
+                                            td {
+                                                @for (index, number) in play.rounds.iter().enumerate() {
+                                                    @if index > 0 { ", " }
+                                                    "R" (number)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        details {
+                            summary { "Unusual rounds (one-offs)" }
+                            @if flags.is_empty() {
+                                p class="muted" { "No anomaly flags were produced." }
+                            } @else {
+                                table {
+                                    thead {
+                                        tr {
+                                            th scope="col" { "Map" }
+                                            th scope="col" { "Usually" }
+                                            th scope="col" { "Match" }
+                                            th scope="col" { "Round" }
+                                            th scope="col" { "Score" }
+                                            th scope="col" { "Unusual actions" }
+                                        }
+                                    }
+                                    tbody {
+                                        @for flag in flags.iter().take(10) {
+                                            tr {
+                                                td { (capitalize_map(&flag.map)) }
+                                                td { (usual.get(&map_key(&flag.map)).map(String::as_str).unwrap_or("—")) }
+                                                td { (&flag.match_id) }
+                                                td { "R" (flag.number) }
+                                                td { (format!("{:.2}", flag.score)) }
+                                                td {
+                                                    div class="unusual" {
+                                                        @for item in flag.unusual.iter().filter(|item| !item.starts_with("a:first_kill=")) {
+                                                            span class="chip" { (action_label(item)) }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -463,6 +521,202 @@ fn first_plant(round: &Round) -> Option<(char, f32)> {
             _ => None,
         })
         .min_by(|left, right| left.1.total_cmp(&right.1))
+}
+
+#[derive(Debug)]
+struct NewPlayRow {
+    map: String,
+    key: String,
+    rounds: Vec<u8>,
+    league_prevalence: Option<f64>,
+    comeback_rate: Option<f64>,
+}
+
+struct DatedGame<'a> {
+    id: String,
+    date: NaiveDate,
+    rounds: Vec<&'a Round>,
+}
+
+fn new_play_rows(
+    rounds: &[Round],
+    league: Option<&[LeagueRound]>,
+    team: &str,
+    zero_day: Option<&ZeroDayReport>,
+) -> Vec<NewPlayRow> {
+    let target_team = strip_seed_suffix(team.trim());
+    let mut grouped: BTreeMap<(String, String), Vec<&Round>> = BTreeMap::new();
+    for round in rounds.iter().filter(|round| {
+        strip_seed_suffix(round.team.trim()).eq_ignore_ascii_case(&target_team)
+            && matches!(&round.side, Side::Attack)
+            && !round.pistol
+            && round_date(round).is_some()
+    }) {
+        grouped
+            .entry((map_key(&round.map), round.match_id.clone()))
+            .or_default()
+            .push(round);
+    }
+
+    let mut games_by_map: BTreeMap<String, Vec<DatedGame<'_>>> = BTreeMap::new();
+    for ((map, id), game_rounds) in grouped {
+        let Some(date) = game_rounds
+            .iter()
+            .filter_map(|round| round_date(round))
+            .min()
+        else {
+            continue;
+        };
+        games_by_map.entry(map).or_default().push(DatedGame {
+            id,
+            date,
+            rounds: game_rounds,
+        });
+    }
+
+    let (league_rates, league_totals) = league_play_prevalence(league.unwrap_or_default(), team);
+    let mut new_plays = Vec::new();
+    for (map, games) in games_by_map {
+        let Some(recent) = games.iter().max_by(|left, right| {
+            left.date
+                .cmp(&right.date)
+                .then_with(|| left.id.cmp(&right.id))
+        }) else {
+            continue;
+        };
+        let earlier_games: Vec<_> = games
+            .iter()
+            .filter(|game| game.date < recent.date)
+            .collect();
+        if earlier_games.is_empty() {
+            continue;
+        }
+        let mut earlier_keys = HashSet::new();
+        for earlier in earlier_games {
+            for round in &earlier.rounds {
+                if let Some(key) = crate::zeroday::play_key(round) {
+                    earlier_keys.insert(key);
+                }
+            }
+        }
+
+        let mut recent_plays: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for round in &recent.rounds {
+            if let Some(key) = crate::zeroday::play_key(round) {
+                recent_plays.entry(key).or_default().push(round.number);
+            }
+        }
+        for (key, mut play_rounds) in recent_plays {
+            if earlier_keys.contains(&key) {
+                continue;
+            }
+            play_rounds.sort_unstable();
+            play_rounds.dedup();
+            let league_prevalence = league_totals.get(&map).map(|_| {
+                league_rates
+                    .get(&(map.clone(), key.clone()))
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+            let comeback_rate = league_prevalence.and_then(|prevalence| {
+                let bucket = crate::zeroday::league_prevalence_bucket(prevalence);
+                zero_day
+                    .into_iter()
+                    .flat_map(|report| report.new_plays_by_league_prevalence.iter())
+                    .find(|row| row.bucket == bucket)
+                    .and_then(|row| row.reuse_rate)
+            });
+            new_plays.push(NewPlayRow {
+                map: map.clone(),
+                key,
+                rounds: play_rounds,
+                league_prevalence,
+                comeback_rate,
+            });
+        }
+    }
+    new_plays
+}
+
+fn league_play_prevalence(
+    league: &[LeagueRound],
+    report_team: &str,
+) -> (HashMap<(String, String), f64>, HashMap<String, usize>) {
+    let mut map_counts: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+    for round in league.iter().filter(|round| {
+        !round.team.eq_ignore_ascii_case(report_team)
+            && round.items.iter().any(|item| item == "c:side=atk")
+            && !round.items.iter().any(|item| item == "c:pistol")
+    }) {
+        let Some(map) = item_value(&round.items, "c:map=") else {
+            continue;
+        };
+        let Some(site_name) = item_value(&round.items, "a:plant=").filter(|site| *site != "none")
+        else {
+            continue;
+        };
+        let Some(site) = site_name.chars().next() else {
+            continue;
+        };
+        let stats = map_counts.entry(map_key(map)).or_default();
+        stats.0 += 1;
+        if let Some(time) = league_plant_time(round) {
+            let fast_exec = round.items.iter().any(|item| item == "a:exec_agents=4+");
+            if let Some(key) = crate::zeroday::play_key_from_parts(site, time, fast_exec) {
+                *stats.1.entry(key).or_default() += 1;
+            }
+        }
+    }
+
+    let totals = map_counts
+        .iter()
+        .map(|(map, (total, _))| (map.clone(), *total))
+        .collect();
+    let rates = map_counts
+        .into_iter()
+        .flat_map(|(map, (total, keys))| {
+            keys.into_iter()
+                .map(move |(key, count)| ((map.clone(), key), count as f64 / total as f64))
+        })
+        .collect();
+    (rates, totals)
+}
+
+fn league_plant_time(round: &LeagueRound) -> Option<f32> {
+    round
+        .plant_time
+        .filter(|time| time.is_finite())
+        .or_else(|| {
+            round.items.iter().find_map(|item| match item.as_str() {
+                "a:plant<40s" => Some(20.0),
+                "a:plant40-70s" => Some(55.0),
+                "a:plant>70s" => Some(80.0),
+                _ => None,
+            })
+        })
+}
+
+fn round_date(round: &Round) -> Option<NaiveDate> {
+    round
+        .date
+        .get(..10)
+        .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+}
+
+fn play_label(key: &str) -> String {
+    let mut parts = key.split('|');
+    let site = parts.next().unwrap_or("?");
+    let plant_time = match parts.next().unwrap_or("") {
+        "<40s" => "before 0:40",
+        "40-70s" => "0:40–1:10",
+        ">70s" => "after 1:10",
+        _ => "plant time unknown",
+    };
+    let exec = match parts.next().unwrap_or("") {
+        "fast" => "fast exec",
+        _ => "standard exec",
+    };
+    format!("{site} · {plant_time} · {exec}")
 }
 
 fn item_value<'a>(items: &'a [String], prefix: &str) -> Option<&'a str> {
@@ -819,6 +1073,18 @@ fn map_key(map: &str) -> String {
     map.to_ascii_lowercase()
 }
 
+fn strip_seed_suffix(team: &str) -> String {
+    let team = team.trim();
+    if let Some((name, suffix)) = team.rsplit_once(" (")
+        && suffix.strip_suffix(')').is_some_and(|number| {
+            !number.is_empty() && number.chars().all(|character| character.is_ascii_digit())
+        })
+    {
+        return name.to_owned();
+    }
+    team.to_owned()
+}
+
 fn capitalize_map(map: &str) -> String {
     let normalized = map.to_ascii_lowercase();
     let mut characters = normalized.chars();
@@ -940,13 +1206,14 @@ fn agent_count_label(count: &str) -> &str {
 mod tests {
     use super::{
         MapTendency, RateComparison, action_label, capitalize_map, condition_label, format_count,
-        map_takeaways, map_tendencies, render, render_with_shrinkage, signature_summary,
-        two_proportion_z_test,
+        map_takeaways, map_tendencies, new_play_rows, render, render_with_shrinkage,
+        signature_summary, two_proportion_z_test,
     };
     use crate::anomaly::Flag;
     use crate::backtest::ShrinkageConfig;
     use crate::mining::{LeagueRound, Rule, Signature};
     use crate::model::{Event, Round, Side};
+    use crate::zeroday::{NewPlayBucketMetrics, ZeroDayReport};
 
     #[test]
     fn action_labels_are_human_readable() {
@@ -994,7 +1261,8 @@ mod tests {
 
         assert!(page.contains("Scouting report: &lt;Rivals&gt;"));
         assert!(page.contains("Signatures"));
-        assert!(page.contains("Anomalies — possible new or prepared strats"));
+        assert!(page.contains("New this match"));
+        assert!(page.contains("Unusual rounds (one-offs)"));
         assert!(page.contains("Map tendencies (attack, non-pistol)"));
         assert!(
             page.find("Map tendencies").expect("tendencies section")
@@ -1254,6 +1522,63 @@ mod tests {
 
         assert!(page.contains("80% → next ~60% (league 40%)"));
         assert!(page.contains("Forecasts calibrated on 1,375 held-out games."));
+    }
+
+    #[test]
+    fn new_play_selection_uses_only_the_most_recent_game_per_map() {
+        let make_round =
+            |match_id: &str, date: &str, number: u8, site: char, plant_time: f32| Round {
+                match_id: match_id.to_owned(),
+                map: "Ascent".to_owned(),
+                date: date.to_owned(),
+                number,
+                team: "Alpha (2)".to_owned(),
+                team_id: "alpha".to_owned(),
+                opponent: "Bravo".to_owned(),
+                side: Side::Attack,
+                score_diff: 0,
+                team_loadout: 5000,
+                events: vec![Event::Plant {
+                    t: plant_time,
+                    site,
+                    team: "alpha".to_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                }],
+                won: true,
+                pistol: false,
+                label: None,
+            };
+        let rounds = vec![
+            make_round("older", "2024-01-01", 1, 'A', 30.0),
+            make_round("latest", "2024-01-02", 1, 'B', 50.0),
+        ];
+        let league = [LeagueRound {
+            team: "Other".to_owned(),
+            items: vec![
+                "c:map=Ascent".to_owned(),
+                "c:side=atk".to_owned(),
+                "a:plant=A".to_owned(),
+            ],
+            plant_time: Some(30.0),
+        }];
+        let mut zero_day = ZeroDayReport::default();
+        zero_day
+            .new_plays_by_league_prevalence
+            .push(NewPlayBucketMetrics {
+                bucket: "<2%".to_owned(),
+                count: 5,
+                reuse_rate: Some(0.61),
+                mean_p_after: Some(0.2),
+            });
+
+        let new_plays = new_play_rows(&rounds, Some(&league), "Alpha", Some(&zero_day));
+
+        assert_eq!(new_plays.len(), 1);
+        assert_eq!(new_plays[0].key, "B|40-70s|std");
+        assert_eq!(new_plays[0].rounds, vec![1]);
+        assert_eq!(new_plays[0].league_prevalence, Some(0.0));
+        assert_eq!(new_plays[0].comeback_rate, Some(0.61));
     }
 
     #[test]
