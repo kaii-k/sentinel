@@ -83,9 +83,6 @@ pub fn round_to_items(r: &Round) -> Vec<String> {
     if first_util.is_some_and(|time| time < 5.0) {
         items.push("a:first_util_t<5s".to_owned());
     }
-    if !first_util.is_some_and(|time| time < 30.0) {
-        items.push("a:no_util_30s".to_owned());
-    }
     let exec_agents = r
         .events
         .iter()
@@ -158,7 +155,7 @@ mod tests {
         assert!(items.iter().any(|item| item == "c:map=Ascent"));
         assert!(items.iter().any(|item| item == "a:plant=B"));
         assert!(items.iter().any(|item| item == "a:plant<40s"));
-        assert!(items.iter().any(|item| item == "a:no_util_30s"));
+        assert!(!items.iter().any(|item| item == "a:no_util_30s"));
         assert!(is_condition("c:eco"));
         assert!(!is_condition("a:plant=B"));
 

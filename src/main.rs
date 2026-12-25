@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub mod anomaly;
+pub mod backtest;
 pub mod features;
 pub mod grid;
 pub mod mining;
@@ -19,6 +20,7 @@ pub mod sites;
 pub mod synth;
 
 const SITE_MODEL_PATH: &str = "data/sites.json";
+const SHRINKAGE_PATH: &str = "data/shrinkage.json";
 
 #[derive(Debug, Parser)]
 #[command(name = "sentinel", about = "Scout VALORANT opponents using match data")]
@@ -44,6 +46,17 @@ enum Command {
         #[arg(long, default_value = "../grid-starter")]
         root: PathBuf,
         #[arg(long, default_value = "data/league.json")]
+        out: PathBuf,
+    },
+    /// Run a rolling backtest of per-map tactical signals.
+    Backtest {
+        #[arg(long, default_value = "../grid-starter")]
+        root: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        min_prior_games: usize,
+        #[arg(long, default_value_t = 1)]
+        horizon: usize,
+        #[arg(long, default_value = "data/backtest.json")]
         out: PathBuf,
     },
     /// Ingest all GRID series involving a team.
@@ -179,6 +192,42 @@ fn main() -> Result<()> {
             println!("League rows: {}", league.len());
             print_parse_metrics(series_parsed, &decompressed_bytes, started);
         }
+        Command::Backtest {
+            root,
+            min_prior_games,
+            horizon,
+            out,
+        } => {
+            if horizon == 0 {
+                anyhow::bail!("--horizon must be at least 1");
+            }
+            let started = Instant::now();
+            let site_model = load_site_model()?.with_context(|| {
+                format!(
+                    "missing {SITE_MODEL_PATH}; build it with: sentinel build-sites --root {}",
+                    root.display()
+                )
+            })?;
+            let decompressed_bytes = AtomicU64::new(0);
+            let (mut rounds, series_parsed) =
+                parse_all_series_with_counter(&root, &decompressed_bytes)?;
+            sites::assign(&mut rounds, &site_model);
+            let report = backtest::run(&rounds, min_prior_games, horizon);
+            backtest::print_table(&report);
+            let json = serde_json::to_vec(&report).context("failed to serialize backtest")?;
+            write_output(&out, &json)?;
+            let shrinkage = backtest::shrinkage_config(&report);
+            let shrinkage_json = serde_json::to_vec_pretty(&shrinkage)
+                .context("failed to serialize shrinkage data")?;
+            write_output(Path::new(SHRINKAGE_PATH), &shrinkage_json)?;
+            println!(
+                "Backtest: {series_parsed} series, {} teams, {} test games (horizon {horizon}) in {:.2} s -> {}",
+                report.teams,
+                report.test_games,
+                started.elapsed().as_secs_f64(),
+                out.display()
+            );
+        }
         Command::IngestAll {
             root,
             team,
@@ -251,7 +300,7 @@ fn main() -> Result<()> {
             sites::assign(&mut rounds, &site_model);
 
             let league = load_league_with_hint(&league, &root)?;
-            let page = render_report(&team, &rounds, league.as_deref(), started);
+            let page = render_report(&team, &rounds, league.as_deref(), started)?;
             let out = out.unwrap_or_else(|| {
                 PathBuf::from(format!(
                     "report_{}.html",
@@ -445,7 +494,7 @@ fn main() -> Result<()> {
                         .with_context(|| format!("failed to parse {}", league_path.display()))
                 })
                 .transpose()?;
-            let page = render_report(&team, &rounds, league.as_deref(), started);
+            let page = render_report(&team, &rounds, league.as_deref(), started)?;
 
             std::fs::write(&out, page)
                 .with_context(|| format!("failed to write {}", out.display()))?;
@@ -586,7 +635,7 @@ fn render_report(
     rounds: &[model::Round],
     league: Option<&[mining::LeagueRound]>,
     started: Instant,
-) -> String {
+) -> Result<String> {
     let transactions: Vec<Vec<String>> = rounds.iter().map(features::round_to_items).collect();
     let itemsets = mining::frequent_itemsets(&transactions, 8, 4);
     let candidates = if league.is_some() {
@@ -606,7 +655,26 @@ fn render_report(
     let signatures = mining::signatures(&rules);
     let flags = anomaly::flag(rounds, 0.05);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    report::render(team, rounds, &signatures, &flags, league, elapsed_ms)
+    let shrinkage = load_shrinkage_config()?;
+    Ok(report::render_with_shrinkage(
+        team,
+        rounds,
+        &signatures,
+        &flags,
+        league,
+        elapsed_ms,
+        shrinkage.as_ref(),
+    ))
+}
+
+fn load_shrinkage_config() -> Result<Option<backtest::ShrinkageConfig>> {
+    match std::fs::read(SHRINKAGE_PATH) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .context("failed to parse data/shrinkage.json")
+            .map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("failed to read data/shrinkage.json"),
+    }
 }
 
 fn parse_all_series(root: &Path) -> Result<Vec<model::Round>> {
