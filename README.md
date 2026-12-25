@@ -9,6 +9,8 @@ every other team in the dataset, and flags rounds that don't fit their usual pla
 
 **[▶ Live sample report (synthetic data)](https://kaii-k.github.io/sentinel/sample_report.html)**
 
+**[📄 Methodology & backtest results](METHODOLOGY.md)**
+
 The result is a one-page scouting report that a coach can read in 30 seconds before a match.
 
 > Built in Rust with RustRover and Junie for the Cloud9 × JetBrains *Sky's The Limit*
