@@ -41,6 +41,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .unusual .chip { font-size: .78rem; }
 .sig { font-weight: 750; color: #a9e8ff; }
 .small-sample { display: inline-block; margin-left: 6px; font-size: .78rem; }
+.takeaway-label { display: inline-block; margin-right: 7px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px; color: #a9e8ff; font-size: .72rem; font-weight: 750; text-transform: uppercase; }
 footer { border-top: 1px solid var(--line); padding-top: 18px; color: var(--muted); font-size: .88rem; }
 @media (max-width: 680px) { main { padding: 30px 0; } .action { grid-template-columns: 1fr auto; } .bar-track { grid-column: 1 / -1; grid-row: 2; } .metrics { text-align: right; } table { display: block; overflow-x: auto; } }
 "#;
@@ -111,14 +112,25 @@ pub fn render_with_zero_day(
 
                     section aria-labelledby="takeaways-heading" {
                         h2 id="takeaways-heading" { "Key takeaways" }
-                        @if takeaways.is_empty() {
-                            p class="muted" { "No significant map tendencies versus the league." }
-                        } @else {
-                            ul {
-                                @for takeaway in &takeaways {
-                                    li { (takeaway) }
+                        @if let Some(watch) = takeaways.first().filter(|takeaway| takeaway.fallback) {
+                                p class="muted" { "No reliable differences from the league yet — sample too small" }
+                                @if !watch.text.is_empty() {
+                                    ul {
+                                        li {
+                                            span class="takeaway-label" { "watch" }
+                                            (watch.text)
+                                        }
+                                    }
                                 }
-                            }
+                            } @else {
+                                ul {
+                                    @for takeaway in &takeaways {
+                                        li {
+                                            span class="takeaway-label" { (takeaway.label) }
+                                            (takeaway.text)
+                                        }
+                                    }
+                                }
                         }
                     }
 
@@ -225,14 +237,12 @@ pub fn render_with_zero_day(
                     section aria-labelledby="new-plays-heading" {
                         h2 id="new-plays-heading" { "New this match" }
                         @if new_plays.is_empty() {
-                            p class="muted" { "No new plays in the most recent game on each map." }
+                            p class="muted" { "No new plays on maps with enough history." }
                         } @else {
                             table {
                                 thead {
                                     tr {
-                                        th scope="col" { "Map" }
                                         th scope="col" { "New play" }
-                                        th scope="col" { "Rounds" }
                                     }
                                 }
                                 tbody {
@@ -240,16 +250,18 @@ pub fn render_with_zero_day(
                                         tr {
                                             td {
                                                 (capitalize_map(&play.map))
-                                            }
-                                            td {
-                                                (play_label(&play.key))
-                                                " — new · league "
+                                                " · " (play.site) " · "
+                                                (if play.fast_exec { "fast exec" } else { "standard exec" })
+                                                " ("
+                                                @for (index, timing) in play.timing_buckets.iter().enumerate() {
+                                                    @if index > 0 { ", " }
+                                                    (timing)
+                                                }
+                                                ") — new · league "
                                                 (play.league_prevalence.map_or_else(|| "—".to_owned(), |rate| format!("{:.0}%", rate * 100.0)))
                                                 " · comes back "
-                                                (play.comeback_rate.map_or_else(|| "—".to_owned(), |rate| format!("{:.0}%", rate * 100.0)))
-                                                " of the time"
-                                            }
-                                            td {
+                                                (play.comeback_rate.map_or_else(|| "—".to_owned(), |rate| format!("~{:.0}%", rate * 100.0)))
+                                                " · "
                                                 @for (index, number) in play.rounds.iter().enumerate() {
                                                     @if index > 0 { ", " }
                                                     "R" (number)
@@ -526,10 +538,26 @@ fn first_plant(round: &Round) -> Option<(char, f32)> {
 #[derive(Debug)]
 struct NewPlayRow {
     map: String,
-    key: String,
+    site: char,
+    fast_exec: bool,
+    timing_buckets: Vec<String>,
     rounds: Vec<u8>,
     league_prevalence: Option<f64>,
     comeback_rate: Option<f64>,
+}
+
+#[derive(Default)]
+struct NewPlayGroup {
+    timing_buckets: BTreeSet<String>,
+    rounds: Vec<u8>,
+    comeback_weighted: f64,
+    comeback_weight: usize,
+}
+
+struct LeaguePlayPrevalence {
+    totals: HashMap<String, usize>,
+    by_site_exec: HashMap<(String, char, bool), f64>,
+    by_key: HashMap<(String, String), f64>,
 }
 
 struct DatedGame<'a> {
@@ -574,7 +602,7 @@ fn new_play_rows(
         });
     }
 
-    let (league_rates, league_totals) = league_play_prevalence(league.unwrap_or_default(), team);
+    let league_rates = league_play_prevalence(league.unwrap_or_default(), team);
     let mut new_plays = Vec::new();
     for (map, games) in games_by_map {
         let Some(recent) = games.iter().max_by(|left, right| {
@@ -588,16 +616,21 @@ fn new_play_rows(
             .iter()
             .filter(|game| game.date < recent.date)
             .collect();
-        if earlier_games.is_empty() {
+        if earlier_games.len() < 3 {
             continue;
         }
         let mut earlier_keys = HashSet::new();
+        let mut prior_planted_rounds = 0;
         for earlier in earlier_games {
             for round in &earlier.rounds {
                 if let Some(key) = crate::zeroday::play_key(round) {
                     earlier_keys.insert(key);
+                    prior_planted_rounds += 1;
                 }
             }
+        }
+        if prior_planted_rounds < 20 {
+            continue;
         }
 
         let mut recent_plays: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -606,19 +639,27 @@ fn new_play_rows(
                 recent_plays.entry(key).or_default().push(round.number);
             }
         }
+        let mut merged_plays: BTreeMap<(char, bool), NewPlayGroup> = BTreeMap::new();
         for (key, mut play_rounds) in recent_plays {
             if earlier_keys.contains(&key) {
                 continue;
             }
+            let Some((site, timing, fast_exec)) = play_key_parts(&key) else {
+                continue;
+            };
+            let Some(timing_label) = plant_timing_label(timing) else {
+                continue;
+            };
             play_rounds.sort_unstable();
             play_rounds.dedup();
-            let league_prevalence = league_totals.get(&map).map(|_| {
+            let key_prevalence = league_rates.totals.get(&map).map(|_| {
                 league_rates
+                    .by_key
                     .get(&(map.clone(), key.clone()))
                     .copied()
                     .unwrap_or(0.0)
             });
-            let comeback_rate = league_prevalence.and_then(|prevalence| {
+            let key_comeback_rate = key_prevalence.and_then(|prevalence| {
                 let bucket = crate::zeroday::league_prevalence_bucket(prevalence);
                 zero_day
                     .into_iter()
@@ -626,31 +667,87 @@ fn new_play_rows(
                     .find(|row| row.bucket == bucket)
                     .and_then(|row| row.reuse_rate)
             });
+            let group = merged_plays.entry((site, fast_exec)).or_default();
+            group.timing_buckets.insert(timing_label.to_owned());
+            if let Some(rate) = key_comeback_rate {
+                group.comeback_weighted += rate * play_rounds.len() as f64;
+                group.comeback_weight += play_rounds.len();
+            }
+            group.rounds.extend(play_rounds);
+        }
+        for ((site, fast_exec), mut group) in merged_plays {
+            group.rounds.sort_unstable();
+            group.rounds.dedup();
+            let league_prevalence = league_rates.totals.get(&map).map(|_| {
+                league_rates
+                    .by_site_exec
+                    .get(&(map.clone(), site, fast_exec))
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+            let comeback_rate = (group.comeback_weight > 0)
+                .then(|| group.comeback_weighted / group.comeback_weight as f64);
             new_plays.push(NewPlayRow {
                 map: map.clone(),
-                key,
-                rounds: play_rounds,
+                site,
+                fast_exec,
+                timing_buckets: group.timing_buckets.into_iter().collect(),
+                rounds: group.rounds,
                 league_prevalence,
                 comeback_rate,
             });
         }
     }
+    new_plays.sort_by(|left, right| {
+        right
+            .comeback_rate
+            .unwrap_or(-1.0)
+            .total_cmp(&left.comeback_rate.unwrap_or(-1.0))
+            .then_with(|| right.rounds.len().cmp(&left.rounds.len()))
+            .then_with(|| left.map.cmp(&right.map))
+            .then_with(|| left.site.cmp(&right.site))
+            .then_with(|| left.fast_exec.cmp(&right.fast_exec))
+    });
+    new_plays.truncate(5);
     new_plays
 }
 
-fn league_play_prevalence(
-    league: &[LeagueRound],
-    report_team: &str,
-) -> (HashMap<(String, String), f64>, HashMap<String, usize>) {
-    let mut map_counts: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+fn play_key_parts(key: &str) -> Option<(char, &str, bool)> {
+    let mut parts = key.split('|');
+    let site = parts.next()?.chars().next()?;
+    let timing = parts.next()?;
+    let fast_exec = match parts.next()? {
+        "fast" => true,
+        "std" => false,
+        _ => return None,
+    };
+    parts.next().is_none().then_some((site, timing, fast_exec))
+}
+
+fn plant_timing_label(timing: &str) -> Option<&'static str> {
+    match timing {
+        "<40s" => Some("before 0:40"),
+        "40-70s" => Some("0:40–1:10"),
+        ">70s" => Some("after 1:10"),
+        _ => None,
+    }
+}
+
+fn league_play_prevalence(league: &[LeagueRound], report_team: &str) -> LeaguePlayPrevalence {
+    let target_team = strip_seed_suffix(report_team.trim());
+    let mut map_totals: HashMap<String, usize> = HashMap::new();
+    let mut site_exec_counts: HashMap<(String, char, bool), usize> = HashMap::new();
+    let mut key_counts: HashMap<(String, String), usize> = HashMap::new();
     for round in league.iter().filter(|round| {
-        !round.team.eq_ignore_ascii_case(report_team)
+        !strip_seed_suffix(round.team.trim()).eq_ignore_ascii_case(&target_team)
             && round.items.iter().any(|item| item == "c:side=atk")
             && !round.items.iter().any(|item| item == "c:pistol")
     }) {
         let Some(map) = item_value(&round.items, "c:map=") else {
             continue;
         };
+        let map = map_key(map);
+        *map_totals.entry(map.clone()).or_default() += 1;
         let Some(site_name) = item_value(&round.items, "a:plant=").filter(|site| *site != "none")
         else {
             continue;
@@ -658,28 +755,38 @@ fn league_play_prevalence(
         let Some(site) = site_name.chars().next() else {
             continue;
         };
-        let stats = map_counts.entry(map_key(map)).or_default();
-        stats.0 += 1;
-        if let Some(time) = league_plant_time(round) {
-            let fast_exec = round.items.iter().any(|item| item == "a:exec_agents=4+");
-            if let Some(key) = crate::zeroday::play_key_from_parts(site, time, fast_exec) {
-                *stats.1.entry(key).or_default() += 1;
-            }
+        let fast_exec = round.items.iter().any(|item| item == "a:exec_agents=4+");
+        *site_exec_counts
+            .entry((map.clone(), site, fast_exec))
+            .or_default() += 1;
+        if let Some(time) = league_plant_time(round)
+            && let Some(key) = crate::zeroday::play_key_from_parts(site, time, fast_exec)
+        {
+            *key_counts.entry((map, key)).or_default() += 1;
         }
     }
 
-    let totals = map_counts
-        .iter()
-        .map(|(map, (total, _))| (map.clone(), *total))
-        .collect();
-    let rates = map_counts
+    let by_site_exec = site_exec_counts
         .into_iter()
-        .flat_map(|(map, (total, keys))| {
-            keys.into_iter()
-                .map(move |(key, count)| ((map.clone(), key), count as f64 / total as f64))
+        .filter_map(|(key, count)| {
+            map_totals
+                .get(&key.0)
+                .map(|total| (key, count as f64 / *total as f64))
         })
         .collect();
-    (rates, totals)
+    let by_key = key_counts
+        .into_iter()
+        .filter_map(|(key, count)| {
+            map_totals
+                .get(&key.0)
+                .map(|total| (key, count as f64 / *total as f64))
+        })
+        .collect();
+    LeaguePlayPrevalence {
+        totals: map_totals,
+        by_site_exec,
+        by_key,
+    }
 }
 
 fn league_plant_time(round: &LeagueRound) -> Option<f32> {
@@ -701,22 +808,6 @@ fn round_date(round: &Round) -> Option<NaiveDate> {
         .date
         .get(..10)
         .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
-}
-
-fn play_label(key: &str) -> String {
-    let mut parts = key.split('|');
-    let site = parts.next().unwrap_or("?");
-    let plant_time = match parts.next().unwrap_or("") {
-        "<40s" => "before 0:40",
-        "40-70s" => "0:40–1:10",
-        ">70s" => "after 1:10",
-        _ => "plant time unknown",
-    };
-    let exec = match parts.next().unwrap_or("") {
-        "fast" => "fast exec",
-        _ => "standard exec",
-    };
-    format!("{site} · {plant_time} · {exec}")
 }
 
 fn item_value<'a>(items: &'a [String], prefix: &str) -> Option<&'a str> {
@@ -850,110 +941,196 @@ fn median_time(times: &mut [f32]) -> Option<f32> {
     }
 }
 
-fn map_takeaways(tendencies: &[MapTendency], use_shrunk_forecasts: bool) -> Vec<String> {
-    let mut candidates = Vec::new();
-    for tendency in tendencies {
-        for (site, comparison) in &tendency.site_split {
-            let Some((pct, league_pct, z, forecast, horizon)) =
-                takeaway_rates(comparison, use_shrunk_forecasts)
-            else {
-                continue;
-            };
-            if !z.is_some_and(|z| z.abs() >= 1.96) {
-                continue;
-            }
-            let difference = pct - league_pct;
-            let rate = takeaway_rate_label(pct, forecast, horizon, true);
-            let wording = if difference > 0.0 {
-                format!(
-                    "{} attack: hits {site} {rate} (league {:.0}%) — stack {site}.",
-                    tendency.map, league_pct
-                )
-            } else {
-                format!(
-                    "{} attack: hits {site} only {rate} (league {:.0}%).",
-                    tendency.map, league_pct
-                )
-            };
-            candidates.push((tendency.rounds >= 20, difference.abs(), wording));
-        }
-        if let Some((pct, league_pct, z, forecast, horizon)) =
-            takeaway_rates(&tendency.fast_exec, use_shrunk_forecasts)
-            && z.is_some_and(|z| z.abs() >= 1.96)
-        {
-            let rate = takeaway_rate_label(pct, forecast, horizon, false);
-            candidates.push((
-                tendency.rounds >= 20,
-                (pct - league_pct).abs(),
-                format!(
-                    "{} attack: fast 4+ util exec {rate} (league {:.0}%).",
-                    tendency.map, league_pct
-                ),
-            ));
-        }
-        if let Some((pct, league_pct, z, forecast, horizon)) =
-            takeaway_rates(&tendency.first_util_fast, use_shrunk_forecasts)
-            && z.is_some_and(|z| z.abs() >= 1.96)
-        {
-            let rate = takeaway_rate_label(pct, forecast, horizon, false);
-            candidates.push((
-                tendency.rounds >= 20,
-                (pct - league_pct).abs(),
-                format!(
-                    "{} attack: first utility before 5s {rate} (league {:.0}%).",
-                    tendency.map, league_pct
-                ),
-            ));
-        }
-        if !use_shrunk_forecasts
-            && let Some(opening) = &tendency.opening_won
-            && let Some(league_pct) = opening.league_pct
-            && opening.z.is_some_and(|z| z.abs() >= 1.96)
-        {
-            let only = if opening.pct < league_pct {
-                "only "
-            } else {
-                ""
-            };
-            candidates.push((
-                tendency.rounds >= 20,
-                (opening.pct - league_pct).abs(),
-                format!(
-                    "{}: wins {only}{:.0}% of opening duels (league {:.0}%).",
-                    tendency.map, opening.pct, league_pct
-                ),
-            ));
-        }
-    }
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.total_cmp(&left.1))
-            .then_with(|| left.2.cmp(&right.2))
-    });
-    candidates
-        .into_iter()
-        .take(3)
-        .map(|(_, _, wording)| wording)
-        .collect()
+#[derive(Debug)]
+struct Takeaway {
+    label: &'static str,
+    text: String,
+    fallback: bool,
 }
 
-fn takeaway_rates(
+#[derive(Debug, Clone)]
+struct TakeawayCandidate {
+    priority: u8,
+    gap: f64,
+    z: Option<f64>,
+    text: String,
+}
+
+#[derive(Clone, Copy)]
+enum TakeawayKind {
+    FastExec,
+    Opening,
+    FirstUtil,
+    Site(char),
+}
+
+fn map_takeaways(tendencies: &[MapTendency], use_shrunk_forecasts: bool) -> Vec<Takeaway> {
+    let mut candidates = Vec::new();
+    for tendency in tendencies.iter().filter(|tendency| tendency.rounds >= 20) {
+        for (site, comparison) in &tendency.site_split {
+            if let Some(candidate) = make_takeaway_candidate(
+                tendency,
+                comparison,
+                use_shrunk_forecasts,
+                TakeawayKind::Site(*site),
+            ) {
+                candidates.push(candidate);
+            }
+        }
+        if let Some(candidate) = make_takeaway_candidate(
+            tendency,
+            &tendency.fast_exec,
+            use_shrunk_forecasts,
+            TakeawayKind::FastExec,
+        ) {
+            candidates.push(candidate);
+        }
+        if let Some(candidate) = make_takeaway_candidate(
+            tendency,
+            &tendency.first_util_fast,
+            use_shrunk_forecasts,
+            TakeawayKind::FirstUtil,
+        ) {
+            candidates.push(candidate);
+        }
+        if let Some(opening) = &tendency.opening_won
+            && let Some(candidate) =
+                make_takeaway_candidate(tendency, opening, false, TakeawayKind::Opening)
+        {
+            candidates.push(candidate);
+        }
+    }
+
+    let mut qualifying: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| takeaway_strength(candidate.z).is_some())
+        .cloned()
+        .collect();
+    qualifying.sort_by(|left, right| {
+        takeaway_strength_rank(left.z)
+            .cmp(&takeaway_strength_rank(right.z))
+            .then_with(|| left.priority.cmp(&right.priority))
+            .then_with(|| right.gap.abs().total_cmp(&left.gap.abs()))
+            .then_with(|| left.text.cmp(&right.text))
+    });
+    if !qualifying.is_empty() {
+        return qualifying
+            .into_iter()
+            .take(3)
+            .map(|candidate| Takeaway {
+                label: takeaway_strength(candidate.z).unwrap_or("moderate"),
+                text: candidate.text,
+                fallback: false,
+            })
+            .collect();
+    }
+
+    candidates.sort_by(|left, right| {
+        right
+            .gap
+            .abs()
+            .total_cmp(&left.gap.abs())
+            .then_with(|| left.priority.cmp(&right.priority))
+            .then_with(|| left.text.cmp(&right.text))
+    });
+    vec![Takeaway {
+        label: "watch",
+        text: candidates
+            .first()
+            .map(|candidate| candidate.text.clone())
+            .unwrap_or_default(),
+        fallback: true,
+    }]
+}
+
+fn make_takeaway_candidate(
+    tendency: &MapTendency,
     comparison: &RateComparison,
     use_shrunk_forecasts: bool,
-) -> Option<(f64, f64, Option<f64>, Option<f64>, Option<usize>)> {
+    kind: TakeawayKind,
+) -> Option<TakeawayCandidate> {
+    let use_forecast = use_shrunk_forecasts && !matches!(kind, TakeawayKind::Opening);
     let league_pct = comparison.league_pct?;
-    if use_shrunk_forecasts {
-        Some((
+    let (pct, z, forecast, horizon) = if use_forecast {
+        (
             comparison.forecast_pct?,
-            league_pct,
             comparison.forecast_z,
             comparison.forecast_pct,
             comparison.forecast_horizon,
-        ))
+        )
     } else {
-        Some((comparison.pct, league_pct, comparison.z, None, None))
+        (comparison.pct, comparison.z, None, None)
+    };
+    let gap = pct - league_pct;
+    let (priority, text) = match kind {
+        TakeawayKind::FastExec => (
+            0,
+            format!(
+                "{} attack: fast 4+ util exec {} (league {:.0}%).",
+                tendency.map,
+                takeaway_rate_label(pct, forecast, horizon, false),
+                league_pct
+            ),
+        ),
+        TakeawayKind::Opening => {
+            let only = if gap < 0.0 { "only " } else { "" };
+            (
+                1,
+                format!(
+                    "{}: wins {only}{pct:.0}% of opening duels (league {league_pct:.0}%).",
+                    tendency.map
+                ),
+            )
+        }
+        TakeawayKind::FirstUtil => (
+            2,
+            format!(
+                "{} attack: first utility before 5s {} (league {:.0}%).",
+                tendency.map,
+                takeaway_rate_label(pct, forecast, horizon, false),
+                league_pct
+            ),
+        ),
+        TakeawayKind::Site(site) => {
+            let rate = takeaway_rate_label(pct, forecast, horizon, true);
+            let wording = if gap > 0.0 {
+                format!(
+                    "{} attack: hits {site} {rate} (league {league_pct:.0}%) — stack {site}.",
+                    tendency.map
+                )
+            } else {
+                format!(
+                    "{} attack: hits {site} only {rate} (league {league_pct:.0}%).",
+                    tendency.map
+                )
+            };
+            (3, wording)
+        }
+    };
+    Some(TakeawayCandidate {
+        priority,
+        gap,
+        z,
+        text,
+    })
+}
+
+fn takeaway_strength(z: Option<f64>) -> Option<&'static str> {
+    let magnitude = z?.abs();
+    if magnitude >= 1.96 {
+        Some("strong")
+    } else if magnitude >= 1.64 {
+        Some("moderate")
+    } else {
+        None
+    }
+}
+
+fn takeaway_strength_rank(z: Option<f64>) -> u8 {
+    if z.is_some_and(|value| value.abs() >= 1.96) {
+        0
+    } else {
+        1
     }
 }
 
@@ -1204,16 +1381,9 @@ fn agent_count_label(count: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MapTendency, RateComparison, action_label, capitalize_map, condition_label, format_count,
-        map_takeaways, map_tendencies, new_play_rows, render, render_with_shrinkage,
-        signature_summary, two_proportion_z_test,
-    };
-    use crate::anomaly::Flag;
-    use crate::backtest::ShrinkageConfig;
-    use crate::mining::{LeagueRound, Rule, Signature};
-    use crate::model::{Event, Round, Side};
-    use crate::zeroday::{NewPlayBucketMetrics, ZeroDayReport};
+    use super::*;
+    use crate::mining::Rule;
+    use crate::zeroday::NewPlayBucketMetrics;
 
     #[test]
     fn action_labels_are_human_readable() {
@@ -1525,7 +1695,7 @@ mod tests {
     }
 
     #[test]
-    fn new_play_selection_uses_only_the_most_recent_game_per_map() {
+    fn new_play_rows_require_history_and_merge_site_exec_timing_buckets() {
         let make_round =
             |match_id: &str, date: &str, number: u8, site: char, plant_time: f32| Round {
                 match_id: match_id.to_owned(),
@@ -1549,36 +1719,144 @@ mod tests {
                 pistol: false,
                 label: None,
             };
-        let rounds = vec![
-            make_round("older", "2024-01-01", 1, 'A', 30.0),
-            make_round("latest", "2024-01-02", 1, 'B', 50.0),
-        ];
-        let league = [LeagueRound {
+        let mut rounds = Vec::new();
+        for game in 0..3 {
+            let match_id = format!("prior-{game}");
+            let date = format!("2024-01-0{}", game + 1);
+            for number in 1..=7 {
+                rounds.push(make_round(&match_id, &date, number, 'A', 30.0));
+            }
+        }
+        let mut fast_round = make_round("latest", "2024-01-04", 23, 'B', 30.0);
+        for agent in 0..4 {
+            fast_round.events.push(Event::Ability {
+                t: 5.0 + agent as f32,
+                player: format!("Player{agent}"),
+                agent: format!("Agent{agent}"),
+                ability: "Utility".to_owned(),
+                team: "alpha".to_owned(),
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        rounds.extend([
+            make_round("latest", "2024-01-04", 19, 'B', 50.0),
+            make_round("latest", "2024-01-04", 20, 'B', 80.0),
+            make_round("latest", "2024-01-04", 22, 'B', 90.0),
+            fast_round,
+        ]);
+        let mut league: Vec<_> = (0..20)
+            .map(|index| {
+                let (site, plant_time) = match index {
+                    0 => ('B', 50.0),
+                    1 => ('B', 30.0),
+                    2 => ('B', 80.0),
+                    _ => ('A', 30.0),
+                };
+                let mut items = vec![
+                    "c:map=Ascent".to_owned(),
+                    "c:side=atk".to_owned(),
+                    format!("a:plant={site}"),
+                ];
+                if index == 1 {
+                    items.push("a:exec_agents=4+".to_owned());
+                }
+                LeagueRound {
+                    team: "Other".to_owned(),
+                    items,
+                    plant_time: Some(plant_time),
+                }
+            })
+            .collect();
+        league.extend((0..20).map(|_| LeagueRound {
             team: "Other".to_owned(),
-            items: vec![
-                "c:map=Ascent".to_owned(),
-                "c:side=atk".to_owned(),
-                "a:plant=A".to_owned(),
-            ],
-            plant_time: Some(30.0),
-        }];
+            items: vec!["c:map=Ascent".to_owned(), "c:side=atk".to_owned()],
+            plant_time: None,
+        }));
         let mut zero_day = ZeroDayReport::default();
         zero_day
             .new_plays_by_league_prevalence
             .push(NewPlayBucketMetrics {
-                bucket: "<2%".to_owned(),
+                bucket: "2-5%".to_owned(),
                 count: 5,
-                reuse_rate: Some(0.61),
+                reuse_rate: Some(0.64),
                 mean_p_after: Some(0.2),
             });
 
         let new_plays = new_play_rows(&rounds, Some(&league), "Alpha", Some(&zero_day));
 
-        assert_eq!(new_plays.len(), 1);
-        assert_eq!(new_plays[0].key, "B|40-70s|std");
-        assert_eq!(new_plays[0].rounds, vec![1]);
-        assert_eq!(new_plays[0].league_prevalence, Some(0.0));
-        assert_eq!(new_plays[0].comeback_rate, Some(0.61));
+        assert_eq!(new_plays.len(), 2);
+        assert_eq!(new_plays[0].site, 'B');
+        assert!(!new_plays[0].fast_exec);
+        assert_eq!(new_plays[0].timing_buckets, vec!["0:40–1:10", "after 1:10"]);
+        assert_eq!(new_plays[0].rounds, vec![19, 20, 22]);
+        assert_eq!(new_plays[0].league_prevalence, Some(0.05));
+        assert_eq!(new_plays[0].comeback_rate, Some(0.64));
+        assert!(new_plays[1].fast_exec);
+        assert_eq!(new_plays[1].rounds, vec![23]);
+
+        let page = render_with_zero_day(
+            "Alpha",
+            &rounds,
+            &[],
+            &[],
+            Some(&league),
+            1.0,
+            None,
+            Some(&zero_day),
+        );
+        assert!(page.contains(
+            "Ascent · B · standard exec (0:40–1:10, after 1:10) — new · league 5% · comes back ~64% · R19, R20, R22"
+        ));
+    }
+
+    #[test]
+    fn new_play_rows_skip_maps_below_either_history_threshold() {
+        let make_round = |match_id: &str, date: &str, number| Round {
+            match_id: match_id.to_owned(),
+            map: "Ascent".to_owned(),
+            date: date.to_owned(),
+            number,
+            team: "Alpha".to_owned(),
+            team_id: "alpha".to_owned(),
+            opponent: "Bravo".to_owned(),
+            side: Side::Attack,
+            score_diff: 0,
+            team_loadout: 5000,
+            events: vec![Event::Plant {
+                t: 30.0,
+                site: 'A',
+                team: "alpha".to_owned(),
+                x: 0.0,
+                y: 0.0,
+            }],
+            won: true,
+            pistol: false,
+            label: None,
+        };
+
+        let rounds: Vec<_> = (0..3)
+            .flat_map(|game| {
+                let match_id = format!("prior-{game}");
+                let date = format!("2024-01-0{}", game + 1);
+                let count: u8 = if game < 2 { 10 } else { 0 };
+                (1..=count).map(move |number| make_round(&match_id, &date, number))
+            })
+            .collect();
+        let mut rounds = rounds;
+        rounds.push(make_round("latest", "2024-01-04", 30));
+        assert!(new_play_rows(&rounds, None, "Alpha", None).is_empty());
+
+        let mut nineteen_plants: Vec<_> = (0..3)
+            .flat_map(|game| {
+                let match_id = format!("prior-{game}");
+                let date = format!("2024-01-0{}", game + 1);
+                let count: u8 = if game == 0 { 7 } else { 6 };
+                (1..=count).map(move |number| make_round(&match_id, &date, number))
+            })
+            .collect();
+        nineteen_plants.push(make_round("latest", "2024-01-04", 30));
+        assert!(new_play_rows(&nineteen_plants, None, "Alpha", None).is_empty());
     }
 
     #[test]
@@ -1627,7 +1905,11 @@ mod tests {
             opening_won: None,
         };
 
-        assert!(map_takeaways(&[tendency], true).is_empty());
+        let takeaways = map_takeaways(&[tendency], true);
+        assert_eq!(takeaways.len(), 1);
+        assert!(takeaways[0].fallback);
+        assert_eq!(takeaways[0].label, "watch");
+        assert!(takeaways[0].text.contains("~55%"));
     }
 
     #[test]
@@ -1716,13 +1998,26 @@ mod tests {
         let takeaways = map_takeaways(&tendencies, false);
 
         assert_eq!(takeaways.len(), 3);
-        assert!(takeaways[0].starts_with("Abyss attack: fast 4+ util exec 100%"));
-        assert!(takeaways[1].starts_with("Ascent: wins only 0% of opening duels"));
-        assert!(takeaways[2].starts_with("Split attack: hits A 90% of the time"));
+        assert_eq!(takeaways[0].label, "strong");
+        assert!(
+            takeaways[0]
+                .text
+                .starts_with("Abyss attack: fast 4+ util exec 100%")
+        );
+        assert!(
+            takeaways[1]
+                .text
+                .starts_with("Ascent: wins only 0% of opening duels")
+        );
+        assert!(
+            takeaways[2]
+                .text
+                .starts_with("Split attack: hits A 90% of the time")
+        );
         assert!(
             !takeaways
                 .iter()
-                .any(|takeaway| takeaway.starts_with("Lotus"))
+                .any(|takeaway| takeaway.text.starts_with("Lotus"))
         );
     }
 
